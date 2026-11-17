@@ -1,0 +1,7 @@
+pre_remove() {
+    if [ -x /usr/bin/facekey ]; then
+        for service in polkit sudo login; do
+            /usr/bin/facekey -pam-disable "$service" >/dev/null 2>&1 || true
+        done
+    fi
+}

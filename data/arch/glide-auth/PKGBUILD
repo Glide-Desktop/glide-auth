@@ -1,0 +1,59 @@
+pkgbase=glide-auth
+pkgname=(glide-keychain glide-facekey)
+pkgver=0.1.r0.g0000000
+pkgrel=1
+pkgdesc="Glide keychain and FaceKey"
+arch=(x86_64)
+url="https://github.com/Glide-Desktop/glide-auth"
+license=(GPL-3.0-or-later)
+makedepends=(git cargo pkgconf pam)
+options=(!lto !debug)
+_git="${GLIDE_GIT:-https://github.com/Glide-Desktop}"
+_target="${GLIDE_CARGO_TARGET:-target}"
+source=("$pkgbase::git+$_git/glide-auth.git")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd "$pkgbase"
+    printf '0.1.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+    cd "$pkgbase"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "$pkgbase"
+    export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR="$_target"
+    cargo build --frozen --release -p glide-keychain -p glide-pam -p glide-face
+}
+
+package_glide-keychain() {
+    pkgdesc="Glide keychain: local, Bitwarden and KeePass vaults, the app-keys keyring and org.freedesktop.secrets"
+    depends=(glibc gcc-libs dbus pam glide-configd)
+    provides=(org.freedesktop.secrets)
+    conflicts=(glide-secret-service)
+    replaces=(glide-secret-service)
+    install=glide-keychain.install
+
+    cd "$pkgbase"
+    install -Dm755 $_target/release/glide-keychain "$pkgdir/usr/bin/glide-keychain"
+    install -Dm755 $_target/release/libpam_glide_keychain.so "$pkgdir/usr/lib/security/pam_glide_keychain.so"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
+
+package_glide-facekey() {
+    pkgdesc="FaceKey: face unlock for the Glide lock screen, polkit and sudo"
+    depends=(glibc gcc-libs polkit pam glide-facekey-models glide-configd)
+    install=glide-facekey.install
+
+    cd "$pkgbase"
+    install -Dm755 $_target/release/facekey "$pkgdir/usr/bin/facekey"
+    install -d "$pkgdir/usr/share/polkit-1/actions"
+    sed 's|/usr/local/bin/facekey|/usr/bin/facekey|' data/polkit/org.glide.facekey.policy \
+        > "$pkgdir/usr/share/polkit-1/actions/org.glide.facekey.policy"
+    chmod 644 "$pkgdir/usr/share/polkit-1/actions/org.glide.facekey.policy"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

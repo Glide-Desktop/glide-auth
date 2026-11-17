@@ -1,0 +1,9 @@
+post_install() {
+    if ! grep -qs pam_glide_keychain.so /etc/pam.d/greetd; then
+        echo ">>> To let the login password open the app keys (Chrome and other Secret Service"
+        echo ">>> programs), add these lines:"
+        echo ">>>   /etc/pam.d/greetd:  -auth optional pam_glide_keychain.so"
+        echo ">>>   /etc/pam.d/greetd:  -session optional pam_glide_keychain.so"
+        echo ">>>   /etc/pam.d/passwd:  -password optional pam_glide_keychain.so"
+    fi
+}
