@@ -1,6 +1,6 @@
 pkgbase=glide-auth
 pkgname=(glide-keychain glide-facekey)
-pkgver=0.1.r0.g0000000
+pkgver=0.1.r57.ge904cd0
 pkgrel=1
 pkgdesc="Glide keychain and FaceKey"
 arch=(x86_64)
@@ -10,12 +10,16 @@ makedepends=(git cargo pkgconf pam)
 options=(!lto !debug)
 _git="${GLIDE_GIT:-https://github.com/Glide-Desktop}"
 _target="${GLIDE_CARGO_TARGET:-target}"
-source=("$pkgbase::git+$_git/glide-auth.git")
+source=("$pkgbase::git+$_git/glide-auth")
 sha256sums=('SKIP')
 
 pkgver() {
     cd "$pkgbase"
-    printf '0.1.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+    if tag="$(git describe --long --tags --abbrev=7 2>/dev/null)"; then
+        printf '%s' "$tag" | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+    else
+        printf '0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+    fi
 }
 
 prepare() {
