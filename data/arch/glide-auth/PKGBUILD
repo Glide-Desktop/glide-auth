@@ -59,5 +59,7 @@ package_glide-facekey() {
     sed 's|/usr/local/bin/facekey|/usr/bin/facekey|' data/polkit/org.glide.facekey.policy \
         > "$pkgdir/usr/share/polkit-1/actions/org.glide.facekey.policy"
     chmod 644 "$pkgdir/usr/share/polkit-1/actions/org.glide.facekey.policy"
+    install -Dm644 data/systemd/polkit-agent-helper-facekey.conf \
+        "$pkgdir/usr/lib/systemd/system/polkit-agent-helper@.service.d/glide-facekey.conf"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
