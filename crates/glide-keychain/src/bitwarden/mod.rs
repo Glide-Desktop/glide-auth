@@ -16,7 +16,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use glide_ipc::keychain::{
-    Conflict, Draft, Hidden, ItemRef, Keep, Login, Send, SendDraft, SyncState, TwoFactorMethod, Vault, VaultKind,
+    Conflict, Draft, Hidden, ItemRef, Keep, Login, Request, Send, SendDraft, SyncState, TwoFactorMethod, Vault,
+    VaultKind,
 };
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -214,6 +215,58 @@ fn send_fault(error: &ApiError) -> Fault {
         Fault::Failed("sending needs the server; you are offline".into())
     } else {
         Fault::Failed(error.to_string())
+    }
+}
+
+/// Server calls for one change, run by `Remote::run` while the daemon is not locked.
+#[derive(Debug)]
+pub struct Remote {
+    session: Session,
+    at: u64,
+    steps: Vec<Step>,
+    then: Then,
+}
+
+#[derive(Debug)]
+enum Step {
+    Post(String, Value),
+    Put(String, Option<Value>),
+    Delete(String),
+}
+
+#[derive(Debug)]
+enum Then {
+    Resolve(String),
+    Send,
+    DisableSend,
+    DeleteSend(String),
+}
+
+#[derive(Debug)]
+pub struct RemoteDone {
+    session: Session,
+    then: Then,
+    result: Result<Option<Value>, ApiError>,
+}
+
+impl Remote {
+    #[must_use]
+    pub fn run(self) -> RemoteDone {
+        let Self { mut session, at, steps, then } = self;
+        let mut result = Ok(None);
+        for step in &steps {
+            result = session
+                .call(at, |client, token| match step {
+                    Step::Post(path, body) => client.post(path, token, body),
+                    Step::Put(path, body) => client.put(path, token, body.as_ref()),
+                    Step::Delete(path) => client.delete(path, token),
+                })
+                .map(Some);
+            if result.is_err() {
+                break;
+            }
+        }
+        RemoteDone { session, then, result }
     }
 }
 
@@ -614,6 +667,143 @@ impl Bitwarden {
         })
     }
 
+    fn remote(&self, at: u64, steps: Vec<Step>, then: Then) -> Result<Remote, Fault> {
+        Ok(Remote { session: self.opened()?.session.clone(), at, steps, then })
+    }
+
+    pub fn begin_remote(&mut self, request: &Request) -> Result<Remote, Fault> {
+        match request {
+            Request::Resolve { item, keep } => self.begin_resolve(&item.id, *keep),
+            Request::CreateSend { draft } => self.begin_create_send(draft),
+            Request::EditSend { id, draft, keep_password } => self.begin_edit_send(id, draft, *keep_password),
+            Request::DisableSend { id, .. } => self.begin_disable_send(id),
+            Request::DeleteSend { id, .. } => self.begin_delete_send(id),
+            _ => Err(Fault::Unsupported),
+        }
+    }
+
+    /// Applies a `Remote` that ran; returns the send it made or changed, if any.
+    pub fn finish_remote(&mut self, done: RemoteDone) -> Result<Option<Send>, Fault> {
+        let RemoteDone { session, then, result } = done;
+        if let Some(open) = self.open.as_mut() {
+            open.session.adopt_tokens(&session);
+        }
+        if session.sealed_refresh() != self.account.refresh {
+            self.account.refresh = session.sealed_refresh();
+            let _ = self.save_account();
+        }
+        match then {
+            Then::Resolve(id) => {
+                let item = result.map_err(|error| Fault::Failed(error.to_string()))?;
+                self.account.clashes.retain(|known| known.id != id);
+                if let Some(item) = item {
+                    self.adopt_cipher(&item)?;
+                }
+                self.wanted = true;
+                self.save_account()?;
+                Ok(None)
+            }
+            Then::Send => {
+                let raw = result.map_err(|error| send_fault(&error))?.unwrap_or_default();
+                self.keep_send(&raw).map(Some)
+            }
+            Then::DisableSend => {
+                let updated = result.map_err(|error| Fault::Failed(error.to_string()))?.unwrap_or_default();
+                self.cache_put("sends", &updated);
+                self.save_account()?;
+                Ok(None)
+            }
+            Then::DeleteSend(id) => {
+                result.map_err(|error| Fault::Failed(error.to_string()))?;
+                self.cache_drop("sends", &id);
+                self.save_account()?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn run_here(&mut self, remote: Remote) -> Result<Option<Send>, Fault> {
+        self.finish_remote(remote.run())
+    }
+
+    pub fn resolve(&mut self, id: &str, keep: Keep) -> Result<(), Fault> {
+        let remote = self.begin_resolve(id, keep)?;
+        self.run_here(remote).map(drop)
+    }
+
+    pub fn create_send(&mut self, draft: &SendDraft) -> Result<Send, Fault> {
+        let remote = self.begin_create_send(draft)?;
+        self.run_here(remote)?.ok_or(Fault::NotFound)
+    }
+
+    pub fn edit_send(&mut self, id: &str, draft: &SendDraft, keep_password: bool) -> Result<Send, Fault> {
+        let remote = self.begin_edit_send(id, draft, keep_password)?;
+        self.run_here(remote)?.ok_or(Fault::NotFound)
+    }
+
+    pub fn delete_send(&mut self, id: &str) -> Result<(), Fault> {
+        let remote = self.begin_delete_send(id)?;
+        self.run_here(remote).map(drop)
+    }
+
+    fn begin_resolve(&mut self, id: &str, keep: Keep) -> Result<Remote, Fault> {
+        self.opened()?;
+        let clash = self.account.clashes.iter().find(|clash| clash.id == id).cloned().ok_or(Fault::NotFound)?;
+        let mut body = clash.body.clone();
+        if let Some(object) = body.as_object_mut() {
+            object.insert(
+                "lastKnownRevisionDate".into(),
+                field(&clash.server, "revisionDate").cloned().unwrap_or(Value::Null),
+            );
+            object.remove("id");
+        }
+        let steps = match keep {
+            Keep::Remote => Vec::new(),
+            Keep::Local | Keep::Both if clash.server.is_null() => vec![Step::Post("/ciphers".into(), body)],
+            Keep::Local => vec![Step::Put(format!("/ciphers/{id}"), Some(body))],
+            Keep::Both => vec![Step::Post("/ciphers".into(), body)],
+        };
+        self.remote(now(), steps, Then::Resolve(id.to_string()))
+    }
+
+    fn begin_create_send(&self, draft: &SendDraft) -> Result<Remote, Fault> {
+        let at = now();
+        let open = self.opened()?;
+        let secret: [u8; 16] = crypto::random_bytes()?;
+        let sealed = open.keys.user.encrypt(&secret)?;
+        let body = send_body(draft, &secret, &sealed, false, at)?;
+        self.remote(at, vec![Step::Post("/sends".into(), body)], Then::Send)
+    }
+
+    fn begin_edit_send(&self, id: &str, draft: &SendDraft, keep_password: bool) -> Result<Remote, Fault> {
+        let at = now();
+        let open = self.opened()?;
+        let raw = self.raw_sends().into_iter().find(|raw| text(raw, "id") == Some(id)).ok_or(Fault::NotFound)?;
+        let sealed = text(&raw, "key").ok_or(Fault::NotFound)?;
+        let secret = open.keys.user.decrypt(sealed)?;
+        let disabled = field(&raw, "disabled").and_then(Value::as_bool).unwrap_or(false);
+        let body = send_body(draft, &secret, sealed, disabled, at)?;
+        let had_password = text(&raw, "password").is_some_and(|hash| !hash.is_empty());
+        let mut steps = vec![Step::Put(format!("/sends/{id}"), Some(body))];
+        if had_password && !keep_password && draft.password.as_ref().is_none_or(Hidden::is_empty) {
+            steps.push(Step::Put(format!("/sends/{id}/remove-password"), None));
+        }
+        self.remote(at, steps, Then::Send)
+    }
+
+    fn begin_disable_send(&self, id: &str) -> Result<Remote, Fault> {
+        let mut raw = self.raw_sends().into_iter().find(|raw| text(raw, "id") == Some(id)).ok_or(Fault::NotFound)?;
+        if let Some(object) = raw.as_object_mut() {
+            object.insert("disabled".into(), json!(true));
+            object.remove("password");
+        }
+        self.remote(now(), vec![Step::Put(format!("/sends/{id}"), Some(raw))], Then::DisableSend)
+    }
+
+    fn begin_delete_send(&self, id: &str) -> Result<Remote, Fault> {
+        self.remote(now(), vec![Step::Delete(format!("/sends/{id}"))], Then::DeleteSend(id.to_string()))
+    }
+
     fn keep_send(&mut self, raw: &Value) -> Result<Send, Fault> {
         self.cache_put("sends", raw);
         self.save_account()?;
@@ -853,51 +1043,9 @@ impl Provider for Bitwarden {
             .collect()
     }
 
-    fn resolve(&mut self, id: &str, keep: Keep) -> Result<(), Fault> {
-        let at = now();
-        self.opened()?;
-        let clash = self.account.clashes.iter().find(|clash| clash.id == id).cloned().ok_or(Fault::NotFound)?;
-        let mut body = clash.body.clone();
-        if let Some(object) = body.as_object_mut() {
-            object.insert(
-                "lastKnownRevisionDate".into(),
-                field(&clash.server, "revisionDate").cloned().unwrap_or(Value::Null),
-            );
-            object.remove("id");
-        }
-        let outcome = match keep {
-            Keep::Remote => Ok(None),
-            Keep::Local | Keep::Both if clash.server.is_null() => {
-                self.call(at, |client, token| client.post("/ciphers", token, &body)).map(Some)
-            }
-            Keep::Local => {
-                self.call(at, |client, token| client.put(&format!("/ciphers/{id}"), token, Some(&body))).map(Some)
-            }
-            Keep::Both => self.call(at, |client, token| client.post("/ciphers", token, &body)).map(Some),
-        };
-        let item = outcome.map_err(|error| Fault::Failed(error.to_string()))?;
-        self.account.clashes.retain(|known| known.id != id);
-        if let Some(item) = item {
-            self.adopt_cipher(&item)?;
-        }
-        self.wanted = true;
-        self.save_account()
-    }
-
     fn sends(&self) -> Result<Vec<Send>, Fault> {
         self.opened()?;
         Ok(self.raw_sends().iter().filter_map(|raw| self.send_of(raw)).collect())
-    }
-
-    fn create_send(&mut self, draft: &SendDraft) -> Result<Send, Fault> {
-        let at = now();
-        let open = self.opened()?;
-        let secret: [u8; 16] = crypto::random_bytes()?;
-        let sealed = open.keys.user.encrypt(&secret)?;
-        let body = send_body(draft, &secret, &sealed, false, at)?;
-        let created =
-            self.call(at, |client, token| client.post("/sends", token, &body)).map_err(|error| send_fault(&error))?;
-        self.keep_send(&created)
     }
 
     fn send_text(&self, id: &str) -> Result<Hidden, Fault> {
@@ -906,48 +1054,6 @@ impl Provider for Bitwarden {
         let secret = open.keys.user.decrypt(text(&raw, "key").ok_or(Fault::NotFound)?)?;
         let sealed = field(&raw, "text").and_then(|body| text(body, "text")).ok_or(Fault::NotFound)?;
         Ok(Hidden::new(SymmetricKey::send_key(&secret).decrypt_text(sealed)?))
-    }
-
-    fn edit_send(&mut self, id: &str, draft: &SendDraft, keep_password: bool) -> Result<Send, Fault> {
-        let at = now();
-        let open = self.opened()?;
-        let raw = self.raw_sends().into_iter().find(|raw| text(raw, "id") == Some(id)).ok_or(Fault::NotFound)?;
-        let sealed = text(&raw, "key").ok_or(Fault::NotFound)?;
-        let secret = open.keys.user.decrypt(sealed)?;
-        let disabled = field(&raw, "disabled").and_then(Value::as_bool).unwrap_or(false);
-        let body = send_body(draft, &secret, sealed, disabled, at)?;
-        let had_password = text(&raw, "password").is_some_and(|hash| !hash.is_empty());
-        let path = format!("/sends/{id}");
-        let mut updated =
-            self.call(at, |client, token| client.put(&path, token, Some(&body))).map_err(|error| send_fault(&error))?;
-        if had_password && !keep_password && draft.password.as_ref().is_none_or(Hidden::is_empty) {
-            let path = format!("/sends/{id}/remove-password");
-            updated =
-                self.call(at, |client, token| client.put(&path, token, None)).map_err(|error| send_fault(&error))?;
-        }
-        self.keep_send(&updated)
-    }
-
-    fn disable_send(&mut self, id: &str) -> Result<(), Fault> {
-        let at = now();
-        let mut raw = self.raw_sends().into_iter().find(|raw| text(raw, "id") == Some(id)).ok_or(Fault::NotFound)?;
-        if let Some(object) = raw.as_object_mut() {
-            object.insert("disabled".into(), json!(true));
-            object.remove("password");
-        }
-        let updated = self
-            .call(at, |client, token| client.put(&format!("/sends/{id}"), token, Some(&raw)))
-            .map_err(|error| Fault::Failed(error.to_string()))?;
-        self.cache_put("sends", &updated);
-        self.save_account()
-    }
-
-    fn delete_send(&mut self, id: &str) -> Result<(), Fault> {
-        let at = now();
-        self.call(at, |client, token| client.delete(&format!("/sends/{id}"), token))
-            .map_err(|error| Fault::Failed(error.to_string()))?;
-        self.cache_drop("sends", id);
-        self.save_account()
     }
 
     fn rename(&mut self, name: &str) {
@@ -981,5 +1087,13 @@ impl Provider for Bitwarden {
 
     fn finish_sync(&mut self, done: SyncDone, now: u64) {
         self.apply_sync(done, now);
+    }
+
+    fn begin_remote(&mut self, request: &Request) -> Result<Remote, Fault> {
+        Self::begin_remote(self, request)
+    }
+
+    fn finish_remote(&mut self, done: RemoteDone) -> Result<Option<Send>, Fault> {
+        Self::finish_remote(self, done)
     }
 }

@@ -1,6 +1,6 @@
 use std::fmt;
 
-use glide_ipc::keychain::{AppLink, Conflict, Draft, Hidden, ItemKind, Keep, Passkey, Send, SendDraft, Site, Vault};
+use glide_ipc::keychain::{AppLink, Conflict, Draft, Hidden, ItemKind, Passkey, Send, Site, Vault};
 
 use crate::vault::{PastSecret, Secret, StoredCard, StoredField};
 
@@ -91,7 +91,7 @@ impl Record {
         self.sites = draft.sites.iter().filter(|site| !site.uri.trim().is_empty()).cloned().collect();
         self.apps =
             draft.apps.iter().filter(|app| !app.app_id.trim().is_empty() || !app.program.is_empty()).cloned().collect();
-        let previous = std::mem::take(&mut self.fields);
+        let mut previous = std::mem::take(&mut self.fields);
         self.fields = draft
             .fields
             .iter()
@@ -99,9 +99,13 @@ impl Record {
             .map(|field| {
                 let name = field.name.trim().to_string();
                 let unseen = field.hidden && field.value.is_empty();
-                let kept = previous.iter().find(|old| unseen && old.hidden && old.name == name);
+                // Take each kept field once so same-named hidden fields keep their own values in order.
+                let kept = previous
+                    .iter()
+                    .position(|old| unseen && old.hidden && old.name == name)
+                    .map(|index| previous.remove(index));
                 StoredField {
-                    value: kept.map_or_else(|| secret_of(&field.value), |old| old.value.clone()),
+                    value: kept.map_or_else(|| secret_of(&field.value), |old| old.value),
                     name,
                     hidden: field.hidden,
                 }
@@ -166,31 +170,11 @@ pub trait Provider: std::marker::Send {
         Vec::new()
     }
 
-    fn resolve(&mut self, _id: &str, _keep: Keep) -> Result<(), Fault> {
-        Err(Fault::Unsupported)
-    }
-
     fn sends(&self) -> Result<Vec<Send>, Fault> {
         Err(Fault::Unsupported)
     }
 
-    fn create_send(&mut self, _draft: &SendDraft) -> Result<Send, Fault> {
-        Err(Fault::Unsupported)
-    }
-
     fn send_text(&self, _id: &str) -> Result<Hidden, Fault> {
-        Err(Fault::Unsupported)
-    }
-
-    fn edit_send(&mut self, _id: &str, _draft: &SendDraft, _keep_password: bool) -> Result<Send, Fault> {
-        Err(Fault::Unsupported)
-    }
-
-    fn disable_send(&mut self, _id: &str) -> Result<(), Fault> {
-        Err(Fault::Unsupported)
-    }
-
-    fn delete_send(&mut self, _id: &str) -> Result<(), Fault> {
         Err(Fault::Unsupported)
     }
 
@@ -221,4 +205,13 @@ pub trait Provider: std::marker::Send {
     }
 
     fn finish_sync(&mut self, _done: crate::bitwarden::SyncDone, _now: u64) {}
+
+    /// Prepares the server calls for a Resolve or send request, so they can run without the daemon lock.
+    fn begin_remote(&mut self, _request: &glide_ipc::keychain::Request) -> Result<crate::bitwarden::Remote, Fault> {
+        Err(Fault::Unsupported)
+    }
+
+    fn finish_remote(&mut self, _done: crate::bitwarden::RemoteDone) -> Result<Option<Send>, Fault> {
+        Err(Fault::Unsupported)
+    }
 }

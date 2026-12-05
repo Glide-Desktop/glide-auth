@@ -6,7 +6,7 @@ use std::time::Duration;
 use glide_ipc::keychain::{Hidden, Login, Request, Response};
 
 use crate::bitwarden::Bitwarden;
-use crate::daemon::{Daemon, export_response, import_failed, login_failed, mutates};
+use crate::daemon::{Daemon, export_response, failed, import_failed, login_failed, mutates};
 
 pub type Events = Arc<dyn Fn(Response) + Send + Sync>;
 
@@ -61,6 +61,20 @@ impl Service {
         let wake = force || mutates(&request);
         let response = match request {
             Request::AddBitwarden { login } => self.add_bitwarden(&login),
+            request @ (Request::Resolve { .. }
+            | Request::CreateSend { .. }
+            | Request::EditSend { .. }
+            | Request::DisableSend { .. }
+            | Request::DeleteSend { .. }) => {
+                let begun = self.daemon().begin_remote(&request);
+                match begun {
+                    Ok((vault, remote)) => {
+                        let done = remote.run();
+                        self.daemon().finish_remote(&vault, done)
+                    }
+                    Err(fault) => failed(fault),
+                }
+            }
             Request::SendLoginEmail { login } => {
                 let dir = self.daemon().accounts_dir();
                 match dir {

@@ -27,7 +27,10 @@ impl Keychain {
     async fn authorize(&self, header: &Header<'_>, connection: &zbus::Connection) -> fdo::Result<()> {
         let sender = header.sender().ok_or_else(|| fdo::Error::AccessDenied("no sender".into()))?.to_owned();
         let pid = fdo::DBusProxy::new(connection).await?.get_connection_unix_process_id(sender.into()).await?;
-        let program = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+        let program = std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|program| {
+            // A client still running a binary that an update replaced reads as "<path> (deleted)".
+            program.to_str().and_then(|text| text.strip_suffix(" (deleted)")).map_or(program.clone(), PathBuf::from)
+        });
         if program.is_some_and(|program| self.allowed.contains(&program)) {
             Ok(())
         } else {

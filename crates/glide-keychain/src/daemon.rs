@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use glide_ipc::keychain::{
-    Candidate, Card, Code, Detail, Field, Folder, Hidden, ItemKind, ItemRef, Keep, LOCAL, LOGIN, Report, Request,
-    Response, SecretKind, Summary, Vault, strength,
+    Candidate, Card, Code, Detail, Field, Folder, Hidden, ItemKind, ItemRef, LOCAL, LOGIN, Report, Request, Response,
+    SecretKind, Summary, Vault, strength,
 };
 
 use crate::bitwarden::{Bitwarden, LoginError, SyncDone, SyncJob};
@@ -68,7 +68,7 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
-fn failed(fault: Fault) -> Response {
+pub(crate) fn failed(fault: Fault) -> Response {
     match fault {
         Fault::Locked => Response::Locked,
         Fault::WrongPassword => Response::WrongPassword,
@@ -189,6 +189,7 @@ impl Daemon {
 
     pub fn adopt_bitwarden(&mut self, mut account: Bitwarden) -> Response {
         let vault = account.vault().id;
+        let mut was_default = false;
         if let Some(existing) = self.providers.iter().position(|provider| {
             let known = provider.vault();
             known.kind == glide_ipc::keychain::VaultKind::Bitwarden
@@ -199,9 +200,13 @@ impl Daemon {
                 account.inherit_offline(offline);
             }
             let _ = self.providers[existing].forget();
-            self.providers.remove(existing);
+            was_default = self.providers.remove(existing).vault().id == self.default;
         }
         self.providers.push(Box::new(account));
+        if was_default {
+            self.default.clone_from(&vault);
+            self.store_settings();
+        }
         Response::VaultAdded { vault }
     }
 
@@ -817,7 +822,6 @@ impl Daemon {
             Request::Conflicts => {
                 Response::Conflicts { list: self.providers.iter().flat_map(|provider| provider.conflicts()).collect() }
             }
-            Request::Resolve { item, keep } => done(self.resolve(&item, keep)),
             Request::Sends => {
                 let mut list = Vec::new();
                 for provider in &self.providers {
@@ -827,24 +831,18 @@ impl Daemon {
                 }
                 Response::Sends { list }
             }
-            Request::CreateSend { draft } => self
-                .provider_mut(&draft.vault)
-                .and_then(|provider| provider.create_send(&draft))
-                .map_or_else(failed, |send| Response::SendCreated { send: Box::new(send) }),
             Request::SendText { vault, id } => self
                 .provider_mut(&vault)
                 .and_then(|provider| provider.send_text(&id))
                 .map_or_else(failed, |secret| Response::Secret { secret }),
-            Request::EditSend { id, draft, keep_password } => self
-                .provider_mut(&draft.vault)
-                .and_then(|provider| provider.edit_send(&id, &draft, keep_password))
-                .map_or_else(failed, |send| Response::SendCreated { send: Box::new(send) }),
-            Request::DisableSend { vault, id } => {
-                done(self.provider_mut(&vault).and_then(|provider| provider.disable_send(&id)))
-            }
-            Request::DeleteSend { vault, id } => {
-                done(self.provider_mut(&vault).and_then(|provider| provider.delete_send(&id)))
-            }
+            request @ (Request::Resolve { .. }
+            | Request::CreateSend { .. }
+            | Request::EditSend { .. }
+            | Request::DisableSend { .. }
+            | Request::DeleteSend { .. }) => match self.begin_remote(&request) {
+                Ok((vault, remote)) => self.finish_remote(&vault, remote.run()),
+                Err(fault) => failed(fault),
+            },
             Request::RemoveVault { vault } => {
                 if vault == LOCAL {
                     return Response::Unsupported;
@@ -866,8 +864,25 @@ impl Daemon {
         }
     }
 
-    fn resolve(&mut self, item: &ItemRef, keep: Keep) -> Result<(), Fault> {
-        self.provider_mut(&item.vault)?.resolve(&item.id, keep)
+    /// Starts a request whose server calls `Service` runs without holding the daemon lock.
+    pub fn begin_remote(&mut self, request: &Request) -> Result<(String, crate::bitwarden::Remote), Fault> {
+        let vault = match request {
+            Request::Resolve { item, .. } => &item.vault,
+            Request::CreateSend { draft } | Request::EditSend { draft, .. } => &draft.vault,
+            Request::DisableSend { vault, .. } | Request::DeleteSend { vault, .. } => vault,
+            _ => return Err(Fault::Unsupported),
+        }
+        .clone();
+        let remote = self.provider_mut(&vault)?.begin_remote(request)?;
+        Ok((vault, remote))
+    }
+
+    pub fn finish_remote(&mut self, vault: &str, done: crate::bitwarden::RemoteDone) -> Response {
+        match self.provider_mut(vault).and_then(|provider| provider.finish_remote(done)) {
+            Ok(Some(send)) => Response::SendCreated { send: Box::new(send) },
+            Ok(None) => Response::Done,
+            Err(fault) => failed(fault),
+        }
     }
 }
 

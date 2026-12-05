@@ -43,9 +43,10 @@ impl Kdf {
     pub fn from_prelogin(
         kind: u8, iterations: u32, memory: Option<u32>, parallelism: Option<u32>,
     ) -> Result<Self, CryptoError> {
+        // Bitwarden's server limits; the upper bounds stop a hostile server from making the KDF hang the daemon.
         match kind {
-            0 if iterations >= 5_000 => Ok(Self::Pbkdf2 { iterations }),
-            1 if iterations >= 1 => Ok(Self::Argon2id {
+            0 if (5_000..=2_000_000).contains(&iterations) => Ok(Self::Pbkdf2 { iterations }),
+            1 if (2..=10).contains(&iterations) => Ok(Self::Argon2id {
                 iterations,
                 memory_mib: memory.filter(|memory| (15..=1024).contains(memory)).ok_or(CryptoError::Kdf)?,
                 parallelism: parallelism.filter(|lanes| (1..=16).contains(lanes)).ok_or(CryptoError::Kdf)?,
@@ -310,6 +311,10 @@ mod tests {
     fn kdf_parameters_out_of_range_are_refused() {
         assert!(Kdf::from_prelogin(0, 600_000, None, None).is_ok());
         assert!(Kdf::from_prelogin(0, 10, None, None).is_err());
+        assert!(Kdf::from_prelogin(0, 2_000_001, None, None).is_err());
+        assert!(Kdf::from_prelogin(1, 11, Some(64), Some(4)).is_err());
+        assert!(Kdf::from_prelogin(1, 3, Some(1025), Some(4)).is_err());
+        assert!(Kdf::from_prelogin(1, 3, Some(64), Some(17)).is_err());
         assert!(Kdf::from_prelogin(1, 3, Some(64), Some(4)).is_ok());
         assert!(Kdf::from_prelogin(1, 3, None, Some(4)).is_err());
         assert!(Kdf::from_prelogin(7, 3, None, None).is_err());

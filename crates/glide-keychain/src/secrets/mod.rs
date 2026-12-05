@@ -77,7 +77,8 @@ pub struct Secrets {
     index_path: PathBuf,
     index: Mutex<Index>,
     sessions: Mutex<Sessions>,
-    prompts: Mutex<HashMap<String, Pending>>,
+    /// Pending prompts, with whether a client has called Prompt on them yet.
+    prompts: Mutex<HashMap<String, (bool, Pending)>>,
     registered: Mutex<BTreeSet<u64>>,
     next: AtomicU64,
 }
@@ -261,14 +262,30 @@ impl Secrets {
                     }
                     (false, Value::from(item_path(id)).try_into().expect("o is owned"))
                 }
-                Err(_) => (true, Value::from(NONE.to_string()).try_into().expect("s is owned")),
+                Err(_) => (true, dismissed_result(pending)),
             },
         }
     }
 
-    fn prompt(self: &Arc<Self>, pending: Pending) -> OwnedObjectPath {
+    async fn prompt(self: &Arc<Self>, pending: Pending, connection: &zbus::Connection) -> OwnedObjectPath {
         let prompt = self.new_path("prompt");
-        lock(&self.prompts).insert(prompt.clone(), pending);
+        lock(&self.prompts).insert(prompt.clone(), (false, pending));
+        let object = PromptObject { secrets: Arc::clone(self), path: prompt.clone() };
+        let _ = connection.object_server().at(prompt.as_str(), object).await;
+        // Drop a prompt nobody calls Prompt on, so its pending secret does not stay in memory.
+        let (secrets, at, connection) = (Arc::clone(self), prompt.clone(), connection.clone());
+        let spawned = std::thread::Builder::new().name("glide-secrets-prompt-expiry".into()).spawn(move || {
+            std::thread::sleep(PROMPT_WAIT);
+            let mut prompts = lock(&secrets.prompts);
+            if prompts.get(&at).is_some_and(|(prompted, _)| !prompted) {
+                prompts.remove(&at);
+                drop(prompts);
+                let _ = zbus::block_on(connection.object_server().remove::<PromptObject, _>(at.as_str()));
+            }
+        });
+        if let Err(err) = spawned {
+            eprintln!("glide-keychain: a Secret Service prompt cannot expire ({err})");
+        }
         path(&prompt)
     }
 }
@@ -291,6 +308,14 @@ async fn collection_signal(connection: &zbus::Connection, change: Change, id: u6
         }
     }
     Ok(())
+}
+
+/// The Completed result of a dismissed prompt, typed as the call that made it returns.
+fn dismissed_result(pending: &Pending) -> OwnedValue {
+    match pending {
+        Pending::Unlock(_) => Value::from(Vec::<OwnedObjectPath>::new()).try_into().expect("ao is owned"),
+        Pending::Create { .. } => Value::from(path(NONE)).try_into().expect("o is owned"),
+    }
 }
 
 fn attributes_of(properties: &HashMap<String, OwnedValue>) -> BTreeMap<String, String> {
@@ -375,14 +400,12 @@ impl ServiceObject {
     }
 
     async fn unlock(
-        &self, objects: Vec<OwnedObjectPath>, #[zbus(object_server)] server: &zbus::ObjectServer,
+        &self, objects: Vec<OwnedObjectPath>, #[zbus(connection)] connection: &zbus::Connection,
     ) -> fdo::Result<(Vec<OwnedObjectPath>, OwnedObjectPath)> {
         if self.secrets.off(Secrets::unlocked).await {
             return Ok((objects, path(NONE)));
         }
-        let prompt = self.secrets.prompt(Pending::Unlock(objects));
-        let object = PromptObject { secrets: Arc::clone(&self.secrets), path: prompt.to_string() };
-        let _ = server.at(prompt.as_str(), object).await;
+        let prompt = self.secrets.prompt(Pending::Unlock(objects), connection).await;
         Ok((Vec::new(), prompt))
     }
 
@@ -455,10 +478,7 @@ impl CollectionObject {
             replace,
         };
         if !self.secrets.off(Secrets::unlocked).await {
-            let prompt = self.secrets.prompt(pending);
-            let object = PromptObject { secrets: Arc::clone(&self.secrets), path: prompt.to_string() };
-            let _ = server.at(prompt.as_str(), object).await;
-            return Ok((path(NONE), prompt));
+            return Ok((path(NONE), self.secrets.prompt(pending, connection).await));
         }
         let (id, created) = self.secrets.off(move |secrets| secrets.create(&pending)).await?;
         self.secrets.sync_objects(server).await;
@@ -668,11 +688,15 @@ impl PromptObject {
         #[zbus(connection)] connection: &zbus::Connection,
     ) {
         let _ = window_id;
+        match lock(&self.secrets.prompts).get_mut(&self.path) {
+            Some((prompted, _)) => *prompted = true,
+            None => return,
+        }
         let requester = caller_program(&header, connection).await;
         let closed = self.secrets.service.prompts_closed();
         let events = Arc::clone(&self.secrets.events);
         blocking::unblock(move || events(Response::UnlockRequested { vault: Some(LOGIN.into()), requester })).await;
-        let (secrets, path, connection) = (Arc::clone(&self.secrets), self.path.clone(), connection.clone());
+        let (secrets, path, bus) = (Arc::clone(&self.secrets), self.path.clone(), connection.clone());
         let spawned = std::thread::Builder::new().name("glide-secrets-prompt".into()).spawn(move || {
             let started = Instant::now();
             while !secrets.unlocked() && started.elapsed() < PROMPT_WAIT {
@@ -684,25 +708,29 @@ impl PromptObject {
                     break;
                 }
             }
-            let Some(pending) = lock(&secrets.prompts).remove(&path) else {
+            let Some((_, pending)) = lock(&secrets.prompts).remove(&path) else {
                 return;
             };
             let (dismissed, result) = if secrets.unlocked() {
-                secrets.after_unlock(&connection, &pending)
+                secrets.after_unlock(&bus, &pending)
             } else {
-                (true, Value::from(Vec::<OwnedObjectPath>::new()).try_into().expect("ao is owned"))
+                (true, dismissed_result(&pending))
             };
-            let _ = zbus::block_on(complete(&connection, &path, dismissed, result));
+            let _ = zbus::block_on(complete(&bus, &path, dismissed, result));
         });
         if let Err(err) = spawned {
+            let removed = lock(&self.secrets.prompts).remove(&self.path);
+            if let Some((_, pending)) = removed {
+                let _ = complete(connection, &self.path, true, dismissed_result(&pending)).await;
+            }
             eprintln!("glide-keychain: a Secret Service prompt could not wait for the unlock ({err})");
         }
     }
 
     async fn dismiss(&self, #[zbus(connection)] connection: &zbus::Connection) {
-        if lock(&self.secrets.prompts).remove(&self.path).is_some() {
-            let empty: OwnedValue = Value::from(Vec::<OwnedObjectPath>::new()).try_into().expect("ao is owned");
-            let _ = complete(connection, &self.path, true, empty).await;
+        let removed = lock(&self.secrets.prompts).remove(&self.path);
+        if let Some((_, pending)) = removed {
+            let _ = complete(connection, &self.path, true, dismissed_result(&pending)).await;
         }
     }
 

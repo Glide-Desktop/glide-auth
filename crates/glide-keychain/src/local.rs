@@ -129,8 +129,17 @@ impl Local {
         vault::write_atomically(&self.path, &sealed).map_err(|err| Fault::Failed(err.to_string()))
     }
 
-    fn find(&mut self, id: &str) -> Result<&mut Record, Fault> {
-        self.opened_mut()?.records.iter_mut().find(|record| record.id == id).ok_or(Fault::NotFound)
+    /// Applies `change` and writes the file, restoring the previous contents if either step fails.
+    fn transact<T>(&mut self, change: impl FnOnce(&mut Open) -> Result<T, Fault>) -> Result<T, Fault> {
+        let open = self.opened_mut()?;
+        let before = (open.records.clone(), open.folders.clone(), open.next_id, open.services.clone());
+        let result = change(open).and_then(|value| self.save_file().map(|()| value));
+        if result.is_err()
+            && let Some(open) = self.open.as_mut()
+        {
+            (open.records, open.folders, open.next_id, open.services) = before;
+        }
+        result
     }
 
     fn adopt(&mut self, contents: &Contents, key: Key) {
@@ -216,43 +225,47 @@ impl Provider for Local {
     }
 
     fn save(&mut self, draft: &Draft, now: u64) -> Result<String, Fault> {
-        let id = if let Some(existing) = &draft.item {
-            self.find(&existing.id)?.apply(draft, now);
-            existing.id.clone()
-        } else {
-            let open = self.opened_mut()?;
-            open.next_id += 1;
-            let mut record = Record { id: open.next_id.to_string(), created: now, ..Record::default() };
-            record.apply(draft, now);
-            open.records.push(record);
-            open.next_id.to_string()
-        };
-        let open = self.opened_mut()?;
-        if !draft.folder.trim().is_empty() && !open.folders.iter().any(|folder| folder == draft.folder.trim()) {
-            open.folders.push(draft.folder.trim().to_string());
-        }
-        self.save_file()?;
-        Ok(id)
+        self.transact(|open| {
+            let id = if let Some(existing) = &draft.item {
+                find(open, &existing.id)?.apply(draft, now);
+                existing.id.clone()
+            } else {
+                open.next_id += 1;
+                let mut record = Record { id: open.next_id.to_string(), created: now, ..Record::default() };
+                record.apply(draft, now);
+                open.records.push(record);
+                open.next_id.to_string()
+            };
+            if !draft.folder.trim().is_empty() && !open.folders.iter().any(|folder| folder == draft.folder.trim()) {
+                open.folders.push(draft.folder.trim().to_string());
+            }
+            Ok(id)
+        })
     }
 
     fn trash(&mut self, id: &str, now: u64) -> Result<(), Fault> {
-        self.find(id)?.deleted = Some(now);
-        self.save_file()
+        self.transact(|open| {
+            find(open, id)?.deleted = Some(now);
+            Ok(())
+        })
     }
 
     fn restore(&mut self, id: &str) -> Result<(), Fault> {
-        self.find(id)?.deleted = None;
-        self.save_file()
+        self.transact(|open| {
+            find(open, id)?.deleted = None;
+            Ok(())
+        })
     }
 
     fn purge(&mut self, id: &str) -> Result<(), Fault> {
-        let open = self.opened_mut()?;
-        let before = open.records.len();
-        open.records.retain(|record| record.id != id);
-        if open.records.len() == before {
-            return Err(Fault::NotFound);
-        }
-        self.save_file()
+        self.transact(|open| {
+            let before = open.records.len();
+            open.records.retain(|record| record.id != id);
+            if open.records.len() == before {
+                return Err(Fault::NotFound);
+            }
+            Ok(())
+        })
     }
 
     fn rename(&mut self, name: &str) {
@@ -264,13 +277,18 @@ impl Provider for Local {
     }
 
     fn edit_app_secrets(&mut self, edit: &mut dyn FnMut(&mut Vec<Item>, &mut u64)) -> Result<(), Fault> {
-        let open = self.opened_mut()?;
-        edit(&mut open.services, &mut open.next_id);
-        for service in &mut open.services {
-            service.collection = SERVICE_COLLECTION.to_string();
-        }
-        self.save_file()
+        self.transact(|open| {
+            edit(&mut open.services, &mut open.next_id);
+            for service in &mut open.services {
+                service.collection = SERVICE_COLLECTION.to_string();
+            }
+            Ok(())
+        })
     }
+}
+
+fn find<'a>(open: &'a mut Open, id: &str) -> Result<&'a mut Record, Fault> {
+    open.records.iter_mut().find(|record| record.id == id).ok_or(Fault::NotFound)
 }
 
 #[cfg(test)]
@@ -350,6 +368,43 @@ mod tests {
         let converted = record(&old);
         assert_eq!(converted.apps[0].app_id, "org.telegram.desktop");
         assert_eq!(converted.username, "me");
+    }
+
+    #[test]
+    fn a_failed_write_leaves_memory_as_it_was_on_disk() {
+        let path = temp("rollback");
+        let mut local = Local::new(path.clone(), FAST, "Особисте");
+        local.create(&hidden("pw")).unwrap();
+        let id = local.save(&draft("x", "y"), 1).unwrap();
+        let kept = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("blocker")).unwrap();
+        let mut edit = draft("renamed", "changed");
+        edit.item = Some(ItemRef::new(LOCAL, id.clone()));
+        assert!(local.save(&edit, 2).is_err());
+        assert!(local.save(&draft("new", "z"), 2).is_err());
+        assert!(local.trash(&id, 3).is_err());
+        assert!(local.purge(&id).is_err());
+        assert!(local.edit_app_secrets(&mut |services, _| services.push(Item::new("x", "y", 4))).is_err());
+        let record = &local.records().unwrap()[0];
+        assert_eq!((local.records().unwrap().len(), record.name.as_str(), record.deleted), (1, "x", None));
+        assert_eq!(record.password_text(), "y");
+        assert!(local.app_secrets().unwrap().is_empty());
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::write(&path, kept).unwrap();
+        assert_eq!(local.save(&draft("new", "z"), 5).unwrap(), "2");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn unseen_hidden_fields_with_one_name_keep_their_own_values() {
+        let field =
+            |value: &str| glide_ipc::keychain::FieldDraft { name: "pin".into(), value: hidden(value), hidden: true };
+        let mut record = Record::default();
+        record.apply(&Draft { fields: vec![field("1111"), field("2222")], ..draft("x", "y") }, 1);
+        record.apply(&Draft { fields: vec![field(""), field("")], ..draft("x", "y") }, 2);
+        let values: Vec<&[u8]> = record.fields.iter().map(|field| field.value.expose()).collect();
+        assert_eq!(values, [b"1111", b"2222"]);
     }
 
     #[test]
