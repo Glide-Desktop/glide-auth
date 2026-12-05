@@ -886,7 +886,7 @@ dependencies = [
 [[package]]
 name = "glide-config"
 version = "0.1.1"
-source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.0#30b8a011d9420ce2bc5da7a7c5ac5b6cdb871a0d"
+source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.1#72674896c9b2d80a8cbfad4e4c714403a13963b9"
 dependencies = [
  "glide-ipc",
  "libc",
@@ -924,7 +924,7 @@ dependencies = [
 [[package]]
 name = "glide-ipc"
 version = "0.1.0"
-source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.0#30b8a011d9420ce2bc5da7a7c5ac5b6cdb871a0d"
+source = "git+https://github.com/Glide-Desktop/glide-libs?tag=v0.1.1#72674896c9b2d80a8cbfad4e4c714403a13963b9"
 dependencies = [
  "serde",
  "serde_json",
