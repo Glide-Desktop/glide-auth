@@ -16,7 +16,8 @@ repository = "https://github.com/Glide-Desktop/glide-auth"
 
 [profile.release]
 debug = "line-tables-only"
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 
 [profile.dev]
 debug = "line-tables-only"
