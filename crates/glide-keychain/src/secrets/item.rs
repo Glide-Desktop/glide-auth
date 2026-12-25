@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use zbus::fdo;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath};
+use zbus::{ObjectPath, OwnedObjectPath};
 
 use super::collection::{Change, collection_signal};
 use super::{Error, GENERIC, NONE, SecretValue, Secrets, now, path};

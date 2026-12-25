@@ -17,6 +17,10 @@ impl Daemon {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_glide-keychain"))
             .env("XDG_DATA_HOME", data_home)
+            // Keeps the test off the user's own bus and away from the key files of their login.
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .env("XDG_RUNTIME_DIR", data_home)
+            .env("XDG_CONFIG_HOME", data_home)
             .stdin(Stdio::from(OwnedFd::from(theirs)))
             .spawn()
             .unwrap();

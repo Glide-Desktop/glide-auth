@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use zbus::ObjectPath;
 use zbus::fdo;
-use zbus::zvariant::ObjectPath;
 
 use super::session::SessionKey;
 use super::{Error, Secrets, lock};
@@ -21,7 +21,7 @@ impl SessionObject {
 }
 
 impl Secrets {
-    pub fn forget_owner(&self, server: &zbus::blocking::ObjectServer, owner: &str) {
+    pub fn forget_owner(&self, server: &glide_bus::ObjectServer, owner: &str) {
         let paths = lock(&self.sessions).drop_owner(owner);
         for path in paths {
             let _ = server.remove::<SessionObject, _>(path.as_str());
@@ -39,8 +39,8 @@ pub(super) async fn live_names(connection: &zbus::Connection) -> Option<HashSet<
     Some(names.into_iter().map(|name| name.to_string()).collect())
 }
 
-pub(super) fn watch_clients(connection: &zbus::blocking::Connection, secrets: &Arc<Secrets>) -> zbus::Result<()> {
-    let bus = zbus::blocking::fdo::DBusProxy::new(connection)?;
+pub(super) fn watch_clients(connection: &glide_bus::Connection, secrets: &Arc<Secrets>) -> zbus::Result<()> {
+    let bus = glide_bus::fdo::DBusProxy::new(connection)?;
     let changes = bus.receive_name_owner_changed()?;
     let (connection, secrets) = (connection.clone(), Arc::clone(secrets));
     let spawned = std::thread::Builder::new().name("glide-secrets-clients".into()).spawn(move || {

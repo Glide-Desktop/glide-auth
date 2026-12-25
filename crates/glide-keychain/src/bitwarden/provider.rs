@@ -4,10 +4,9 @@ use glide_ipc::keychain::{Conflict, Draft, Hidden, ItemRef, Request, Send, SyncS
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use super::api::{ApiError, field, text};
+use super::api::{field, text};
 use super::crypto::SymmetricKey;
-use super::sync::{NEW_PREFIX, is_new};
-use super::{Bitwarden, Pending, Remote, RemoteDone, SyncDone, SyncJob, cipher, crypto, now};
+use super::{Bitwarden, ChangeDone, ChangeJob, Pending, Remote, RemoteDone, SyncDone, SyncJob, crypto, now};
 use crate::provider::{Fault, Provider, Record};
 
 impl Provider for Bitwarden {
@@ -75,63 +74,35 @@ impl Provider for Bitwarden {
     }
 
     fn save(&mut self, draft: &Draft, now: u64) -> Result<String, Fault> {
-        let open = self.opened()?;
-        let existing = draft.item.as_ref().map(|item| item.id.clone());
-        let mut record = match &existing {
-            Some(id) => open.records.iter().find(|record| record.id == *id).cloned().ok_or(Fault::NotFound)?,
-            None => Record { created: now, ..Record::default() },
-        };
-        record.apply(draft, now);
-        let raw = existing.as_ref().and_then(|id| open.raw.get(id).cloned());
-        let queued =
-            self.syncing || self.offline || existing.as_deref().is_some_and(|id| is_new(id) || self.queued_for(id));
-        let folder = if queued && self.offline {
-            self.known_folder(&record.folder)
-        } else {
-            self.folder_id(&record.folder.clone(), now)
-        };
-        let body = cipher::request(&record, raw.as_ref(), &self.opened()?.keys, folder.as_deref())?;
-        if !queued {
-            let attempt = match &existing {
-                Some(id) => self.call(now, |client, token| client.put(&format!("/ciphers/{id}"), token, Some(&body))),
-                None => self.call(now, |client, token| client.post("/ciphers", token, &body)),
-            };
-            match attempt {
-                Ok(item) => {
-                    self.offline = false;
-                    return self.adopt_cipher(&item);
-                }
-                Err(ApiError::Offline(_)) => self.offline = true,
-                Err(error) => {
-                    self.note(&error);
-                    return Err(Fault::Failed(error.to_string()));
-                }
-            }
-        }
-        let id = match existing {
-            Some(id) => id,
-            None => format!("{NEW_PREFIX}{}", crypto::uuid_v4()?),
-        };
-        let base =
-            if is_new(&id) { None } else { raw.as_ref().and_then(|raw| text(raw, "revisionDate")).map(str::to_string) };
-        let pending = Pending::Save { id: id.clone(), body, base };
-        self.apply_locally(&pending, now);
-        self.enqueue(pending)?;
+        let pending = self.pending_save(draft, now)?;
+        let id = pending.id().to_string();
+        self.change(pending, now)?;
         Ok(id)
     }
 
+    fn save_all(&mut self, drafts: &[Draft], now: u64) -> Result<usize, Fault> {
+        let before = self.account.queue.len();
+        for draft in drafts {
+            if let Ok(pending) = self.pending_save(draft, now) {
+                self.apply_locally(&pending, now);
+                self.account.queue.push(pending);
+            }
+        }
+        self.opened()?;
+        self.wanted = true;
+        self.save_account()?;
+        Ok(self.account.queue.len() - before)
+    }
+
     fn trash(&mut self, id: &str, now: u64) -> Result<(), Fault> {
-        self.opened()?.records.iter().find(|record| record.id == id).ok_or(Fault::NotFound)?;
         self.change(Pending::Trash { id: id.into() }, now)
     }
 
     fn restore(&mut self, id: &str) -> Result<(), Fault> {
-        self.opened()?.records.iter().find(|record| record.id == id).ok_or(Fault::NotFound)?;
         self.change(Pending::Restore { id: id.into() }, now())
     }
 
     fn purge(&mut self, id: &str) -> Result<(), Fault> {
-        self.opened()?.records.iter().find(|record| record.id == id).ok_or(Fault::NotFound)?;
         self.change(Pending::Purge { id: id.into() }, now())
     }
 
@@ -205,6 +176,14 @@ impl Provider for Bitwarden {
 
     fn finish_sync(&mut self, done: SyncDone, now: u64) {
         self.apply_sync(done, now);
+    }
+
+    fn begin_change(&mut self, request: &Request, now: u64) -> Option<ChangeJob> {
+        self.start_change(request, now)
+    }
+
+    fn finish_change(&mut self, done: ChangeDone, now: u64) -> Result<String, Fault> {
+        self.end_change(done, now)
     }
 
     fn begin_remote(&mut self, request: &Request) -> Result<Remote, Fault> {

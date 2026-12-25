@@ -1,8 +1,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rand::RngCore;
-
 use super::report::{DiagnosticReport, build_report};
 use crate::biometrics::{
     BiometricEvaluation, Pipeline, RgbaImage, average_embeddings, best_match_similarity, cosine_similarity,
@@ -38,7 +36,7 @@ impl VerificationSession {
     #[must_use]
     pub fn new(profile: Profile) -> Self {
         let mut id = [0u8; 8];
-        rand::rngs::OsRng.fill_bytes(&mut id);
+        crate::profile::crypto::fill_random(&mut id);
         Self {
             session_id: hex::encode(id),
             profile,

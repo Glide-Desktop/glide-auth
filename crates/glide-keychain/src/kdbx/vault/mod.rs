@@ -145,6 +145,14 @@ impl KeePass {
     }
 }
 
+fn add(database: &mut Database, draft: &Draft) -> Result<String, Fault> {
+    let group = group_for(database, &draft.folder);
+    let mut parent = database.group_mut(group).ok_or(Fault::NotFound)?;
+    let mut entry = parent.add_entry();
+    write(&mut entry, draft);
+    Ok(entry.id().to_string())
+}
+
 impl Provider for KeePass {
     fn vault(&self) -> Vault {
         Vault {
@@ -200,11 +208,7 @@ impl Provider for KeePass {
     fn save(&mut self, draft: &Draft, _now: u64) -> Result<String, Fault> {
         self.change(|database| {
             let Some(item) = &draft.item else {
-                let group = group_for(database, &draft.folder);
-                let mut parent = database.group_mut(group).ok_or(Fault::NotFound)?;
-                let mut entry = parent.add_entry();
-                write(&mut entry, draft);
-                return Ok(entry.id().to_string());
+                return add(database, draft);
             };
             let id = find(database, &item.id)?;
             let bin = database.recycle_bin().map(|bin| bin.id());
@@ -217,6 +221,15 @@ impl Provider for KeePass {
                 place(database, id, group)?;
             }
             Ok(item.id.clone())
+        })
+    }
+
+    fn save_all(&mut self, drafts: &[Draft], _now: u64) -> Result<usize, Fault> {
+        self.change(|database| {
+            for draft in drafts {
+                add(database, draft)?;
+            }
+            Ok(drafts.len())
         })
     }
 

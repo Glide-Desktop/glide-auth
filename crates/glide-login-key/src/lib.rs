@@ -62,6 +62,11 @@ mod tests {
         let first = wrapping_key(b"hunter2", "artem", 1000).unwrap();
         assert_eq!(*first, *wrapping_key(b"hunter2", "artem", 1000).unwrap());
         assert_ne!(*first, *wrapping_key(b"hunter3", "artem", 1000).unwrap());
+        let from_0_2_2 = [
+            86, 126, 170, 98, 206, 31, 225, 145, 85, 251, 235, 254, 197, 55, 221, 125, 12, 251, 198, 134, 173, 200, 78,
+            67, 135, 78, 25, 64, 128, 1, 113, 165,
+        ];
+        assert_eq!(*first, from_0_2_2, "a changed key would lock every login keyring");
     }
 
     #[test]

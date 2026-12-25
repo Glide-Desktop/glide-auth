@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use glide_ipc::keychain::{LOGIN, Response};
 use zbus::fdo;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 use super::collection::{Change, collection_signal};
 use super::{NONE, Secrets, item_path, lock, path};
@@ -60,7 +60,7 @@ impl PromptObject {
             } else {
                 (true, dismissed_result(&pending))
             };
-            let _ = zbus::block_on(complete(&bus, &path, dismissed, result));
+            let _ = glide_bus::block_on(complete(&bus, &path, dismissed, result));
         });
         if let Err(err) = spawned {
             let removed = lock(&self.secrets.prompts).remove(&self.path);
@@ -79,20 +79,20 @@ impl PromptObject {
     }
 
     #[zbus(signal)]
-    async fn completed(emitter: &SignalEmitter<'_>, dismissed: bool, result: Value<'_>) -> zbus::Result<()>;
+    async fn completed(emitter: &SignalEmitter<'_>, dismissed: bool, result: Variant<'_>) -> zbus::Result<()>;
 }
 
 impl Secrets {
-    fn after_unlock(self: &Arc<Self>, connection: &zbus::Connection, pending: &Pending) -> (bool, OwnedValue) {
+    fn after_unlock(self: &Arc<Self>, connection: &zbus::Connection, pending: &Pending) -> (bool, OwnedVariant) {
         match pending {
-            Pending::Unlock(objects) => (false, Value::from(objects.clone()).try_into().expect("ao is owned")),
+            Pending::Unlock(objects) => (false, Variant::from(objects.clone()).try_into().expect("ao is owned")),
             Pending::Create { .. } => match self.create(pending) {
                 Ok((id, created)) => {
-                    zbus::block_on(self.sync_objects(connection.object_server()));
+                    glide_bus::block_on(self.sync_objects(connection.object_server()));
                     if created {
-                        let _ = zbus::block_on(collection_signal(connection, Change::Created, id));
+                        let _ = glide_bus::block_on(collection_signal(connection, Change::Created, id));
                     }
-                    (false, Value::from(item_path(id)).try_into().expect("o is owned"))
+                    (false, Variant::from(item_path(id)).try_into().expect("o is owned"))
                 }
                 Err(_) => (true, dismissed_result(pending)),
             },
@@ -112,7 +112,7 @@ impl Secrets {
             if prompts.get(&at).is_some_and(|(prompted, _)| !prompted) {
                 prompts.remove(&at);
                 drop(prompts);
-                let _ = zbus::block_on(connection.object_server().remove::<PromptObject, _>(at.as_str()));
+                let _ = glide_bus::block_on(connection.object_server().remove::<PromptObject, _>(at.as_str()));
             }
         });
         if let Err(err) = spawned {
@@ -123,10 +123,10 @@ impl Secrets {
 }
 
 /// The Completed result of a dismissed prompt, typed as the call that made it returns.
-fn dismissed_result(pending: &Pending) -> OwnedValue {
+fn dismissed_result(pending: &Pending) -> OwnedVariant {
     match pending {
-        Pending::Unlock(_) => Value::from(Vec::<OwnedObjectPath>::new()).try_into().expect("ao is owned"),
-        Pending::Create { .. } => Value::from(path(NONE)).try_into().expect("o is owned"),
+        Pending::Unlock(_) => Variant::from(Vec::<OwnedObjectPath>::new()).try_into().expect("ao is owned"),
+        Pending::Create { .. } => Variant::from(path(NONE)).try_into().expect("o is owned"),
     }
 }
 
@@ -137,9 +137,9 @@ async fn caller_program(header: &zbus::message::Header<'_>, connection: &zbus::C
     std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|path| path.display().to_string())
 }
 
-async fn complete(connection: &zbus::Connection, at: &str, dismissed: bool, result: OwnedValue) -> zbus::Result<()> {
+async fn complete(connection: &zbus::Connection, at: &str, dismissed: bool, result: OwnedVariant) -> zbus::Result<()> {
     let emitter = SignalEmitter::new(connection, at.to_string())?;
-    PromptObject::completed(&emitter, dismissed, Value::from(result)).await?;
+    PromptObject::completed(&emitter, dismissed, Variant::from(result)).await?;
     let _ = connection.object_server().remove::<PromptObject, _>(at).await;
     Ok(())
 }

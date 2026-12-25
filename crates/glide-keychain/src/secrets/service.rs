@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use zbus::fdo;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 use super::clients::live_names;
 use super::prompt::Pending;
@@ -19,11 +19,11 @@ pub struct ServiceObject {
 #[zbus::interface(name = "org.freedesktop.Secret.Service")]
 impl ServiceObject {
     async fn open_session(
-        &self, algorithm: &str, input: OwnedValue, #[zbus(object_server)] server: &zbus::ObjectServer,
+        &self, algorithm: &str, input: OwnedVariant, #[zbus(object_server)] server: &zbus::ObjectServer,
         #[zbus(header)] header: zbus::message::Header<'_>, #[zbus(connection)] connection: &zbus::Connection,
-    ) -> Result<(OwnedValue, OwnedObjectPath), Error> {
-        let (output, key): (OwnedValue, Option<SessionKey>) = match algorithm {
-            session::PLAIN => (Value::from("").try_into().expect("s is owned"), None),
+    ) -> Result<(OwnedVariant, OwnedObjectPath), Error> {
+        let (output, key): (OwnedVariant, Option<SessionKey>) = match algorithm {
+            session::PLAIN => (Variant::from("").try_into().expect("s is owned"), None),
             session::DH => {
                 let peer = Vec::<u8>::try_from(input).map_err(|_| {
                     Error::ZBus(zbus::Error::FDO(Box::new(fdo::Error::InvalidArgs("expected ay".into()))))
@@ -31,7 +31,7 @@ impl ServiceObject {
                 let (public, key) = session::agree(&peer).ok_or_else(|| {
                     Error::ZBus(zbus::Error::FDO(Box::new(fdo::Error::InvalidArgs("bad public key".into()))))
                 })?;
-                (Value::from(public).try_into().expect("ay is owned"), Some(key))
+                (Variant::from(public).try_into().expect("ay is owned"), Some(key))
             }
             _ => return Err(not_supported("the algorithm is not offered")),
         };
@@ -61,7 +61,7 @@ impl ServiceObject {
     }
 
     fn create_collection(
-        &self, properties: HashMap<String, OwnedValue>, alias: &str,
+        &self, properties: HashMap<String, OwnedVariant>, alias: &str,
     ) -> (OwnedObjectPath, OwnedObjectPath) {
         let _ = (properties, alias);
         (path(COLLECTION), path(NONE))
@@ -94,17 +94,21 @@ impl ServiceObject {
         &self, items: Vec<OwnedObjectPath>, session: ObjectPath<'_>,
     ) -> Result<HashMap<OwnedObjectPath, SecretValue>, Error> {
         let key = self.secrets.check_session(&session)?;
-        let all =
-            self.secrets.off(Secrets::items).await.ok_or_else(|| Error::IsLocked("the keychain is locked".into()))?;
-        let mut found = HashMap::new();
-        for object in items {
-            let Some(item) = item_id(object.as_str()).and_then(|id| all.iter().find(|item| item.id == id)) else {
-                continue;
-            };
-            let value = Secrets::secret_of(item, &session, key.as_ref())?;
-            found.insert(object, value);
-        }
-        Ok(found)
+        let wanted: HashMap<u64, OwnedObjectPath> =
+            items.into_iter().filter_map(|object| Some((item_id(object.as_str())?, object))).collect();
+        let session = session.to_owned();
+        self.secrets
+            .off(move |secrets| {
+                secrets.with_items(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| Some((wanted.get(&item.id)?.clone(), item)))
+                        .map(|(object, item)| Ok((object, Secrets::secret_of(item, &session, key.as_ref())?)))
+                        .collect()
+                })
+            })
+            .await
+            .ok_or_else(|| Error::IsLocked("the keychain is locked".into()))?
     }
 
     fn read_alias(&self, name: &str) -> OwnedObjectPath {

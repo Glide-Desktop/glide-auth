@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
+use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant};
 
 use super::prompt::Pending;
 use super::{COLLECTION, DEFAULT_ALIAS, Error, NONE, SecretValue, Secrets, item_path, not_supported, path};
@@ -31,7 +31,7 @@ impl CollectionObject {
     }
 
     async fn create_item(
-        &self, properties: HashMap<String, OwnedValue>, secret: SecretValue, replace: bool,
+        &self, properties: HashMap<String, OwnedVariant>, secret: SecretValue, replace: bool,
         #[zbus(object_server)] server: &zbus::ObjectServer, #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<(OwnedObjectPath, OwnedObjectPath), Error> {
         let value = self.secrets.incoming(&secret)?;
@@ -75,8 +75,8 @@ impl CollectionObject {
 
     #[zbus(property)]
     async fn modified(&self) -> u64 {
-        let items = self.secrets.off(Secrets::items).await;
-        items.map_or(0, |items| items.iter().map(|item| item.modified).max().unwrap_or(0))
+        let latest = |secrets: &Secrets| secrets.with_items(|items| items.iter().map(|item| item.modified).max());
+        self.secrets.off(latest).await.flatten().unwrap_or(0)
     }
 
     #[zbus(signal)]
@@ -109,7 +109,7 @@ pub(super) async fn collection_signal(connection: &zbus::Connection, change: Cha
     Ok(())
 }
 
-fn attributes_of(properties: &HashMap<String, OwnedValue>) -> BTreeMap<String, String> {
+fn attributes_of(properties: &HashMap<String, OwnedVariant>) -> BTreeMap<String, String> {
     properties
         .get(ATTRIBUTES)
         .and_then(|value| value.try_clone().ok())
@@ -118,7 +118,7 @@ fn attributes_of(properties: &HashMap<String, OwnedValue>) -> BTreeMap<String, S
         .unwrap_or_default()
 }
 
-fn label_of(properties: &HashMap<String, OwnedValue>) -> String {
+fn label_of(properties: &HashMap<String, OwnedVariant>) -> String {
     properties
         .get(LABEL)
         .and_then(|value| value.try_clone().ok())

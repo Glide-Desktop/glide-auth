@@ -1,10 +1,8 @@
-use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use hmac::{Hmac, Mac};
-use rsa::{
-    Oaep, RsaPrivateKey, RsaPublicKey, pkcs8::DecodePrivateKey, pkcs8::EncodePrivateKey, pkcs8::EncodePublicKey,
-};
+use hmac::{Hmac, KeyInit, Mac};
+use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -158,7 +156,7 @@ impl SymmetricKey {
         let mac_key = self.mac.as_ref().ok_or(CryptoError::Malformed)?;
         let mut iv = [0u8; 16];
         getrandom::fill(&mut iv).map_err(|_| CryptoError::Decrypt)?;
-        let data = Encryptor::new(self.enc.as_ref().into(), &iv.into()).encrypt_padded_vec_mut::<Pkcs7>(plain);
+        let data = Encryptor::new((&*self.enc).into(), &iv.into()).encrypt_padded_vec::<Pkcs7>(plain);
         let mut mac = HmacSha256::new_from_slice(mac_key.as_ref()).map_err(|_| CryptoError::Malformed)?;
         mac.update(&iv);
         mac.update(&data);
@@ -188,8 +186,8 @@ impl SymmetricKey {
             _ => return Err(CryptoError::Malformed),
         };
         let iv: [u8; 16] = iv.try_into().map_err(|_| CryptoError::Malformed)?;
-        Decryptor::new(self.enc.as_ref().into(), &iv.into())
-            .decrypt_padded_vec_mut::<Pkcs7>(&data)
+        Decryptor::new((&*self.enc).into(), &iv.into())
+            .decrypt_padded_vec::<Pkcs7>(&data)
             .map(Zeroizing::new)
             .map_err(|_| CryptoError::Decrypt)
     }
@@ -211,7 +209,7 @@ pub fn decrypt_optional(key: &SymmetricKey, value: Option<&str>) -> Result<Strin
     }
 }
 
-pub struct PrivateKey(RsaPrivateKey);
+pub struct PrivateKey(rsa::PrivateKey);
 
 impl std::fmt::Debug for PrivateKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -222,15 +220,15 @@ impl std::fmt::Debug for PrivateKey {
 impl PrivateKey {
     pub fn from_encrypted(user_key: &SymmetricKey, value: &str) -> Result<Self, CryptoError> {
         let der = user_key.decrypt(value)?;
-        RsaPrivateKey::from_pkcs8_der(&der).map(Self).map_err(|_| CryptoError::Rsa)
+        rsa::PrivateKey::from_pkcs8_der(&der).map(Self).map_err(|_| CryptoError::Rsa)
     }
 
     pub fn decrypt_key(&self, value: &str) -> Result<SymmetricKey, CryptoError> {
         let (kind, rest) = value.split_once('.').ok_or(CryptoError::Malformed)?;
         let data = STANDARD.decode(rest.split('|').next().unwrap_or_default()).map_err(|_| CryptoError::Malformed)?;
         let plain = match kind {
-            "4" | "6" => self.0.decrypt(Oaep::new::<sha1::Sha1>(), &data),
-            "3" | "5" => self.0.decrypt(Oaep::new::<Sha256>(), &data),
+            "4" | "6" => self.0.oaep_decrypt::<sha1::Sha1>(&data),
+            "3" | "5" => self.0.oaep_decrypt::<Sha256>(&data),
             _ => return Err(CryptoError::Malformed),
         }
         .map_err(|_| CryptoError::Rsa)?;
@@ -244,9 +242,8 @@ pub struct KeyPair {
 }
 
 pub fn generate_key_pair(user_key: &SymmetricKey) -> Result<KeyPair, CryptoError> {
-    let mut rng = rsa::rand_core::OsRng;
-    let private = RsaPrivateKey::new(&mut rng, 2048).map_err(|_| CryptoError::Rsa)?;
-    let public = RsaPublicKey::from(&private).to_public_key_der().map_err(|_| CryptoError::Rsa)?;
+    let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).map_err(|_| CryptoError::Rsa)?;
+    let public = private.as_public_key().to_public_key_der().map_err(|_| CryptoError::Rsa)?;
     let der = private.to_pkcs8_der().map_err(|_| CryptoError::Rsa)?;
     Ok(KeyPair { public: STANDARD.encode(public.as_bytes()), private_encrypted: user_key.encrypt(der.as_bytes())? })
 }
@@ -335,10 +332,9 @@ mod tests {
         let pair = generate_key_pair(&user).expect("pair");
         let private = PrivateKey::from_encrypted(&user, &pair.private_encrypted).expect("private");
         let public = rsa::pkcs8::DecodePublicKey::from_public_key_der(&STANDARD.decode(&pair.public).expect("b64"));
-        let public: RsaPublicKey = public.expect("public");
+        let public: rsa::PublicKey = public.expect("public");
         let org = SymmetricKey::generate().expect("key");
-        let sealed =
-            public.encrypt(&mut rsa::rand_core::OsRng, Oaep::new::<sha1::Sha1>(), &org.to_bytes()).expect("encrypt");
+        let sealed = public.oaep_encrypt::<sha1::Sha1>(&org.to_bytes()).expect("encrypt");
         let wrapped = format!("4.{}", STANDARD.encode(sealed));
         assert_eq!(*private.decrypt_key(&wrapped).expect("unwrap").to_bytes(), *org.to_bytes());
     }

@@ -74,9 +74,9 @@ impl FaceRecognizer {
                 input[2 * PLANE + i] = (aligned.pix[p + 2] as f32 - mean) * scale;
             }
         }
-        let session = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut session = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut out =
-            run_session(&session, self.spec.input, [1, 3, SIDE, SIDE], input, &[self.spec.output], self.spec.name)?;
+            run_session(&mut session, self.spec.input, [1, 3, SIDE, SIDE], input, &[self.spec.output], self.spec.name)?;
         let v = out.swap_remove(0);
         if v.len() < self.spec.dim {
             return Err(BiometricError::Inference(format!("{}: short output", self.spec.name)));

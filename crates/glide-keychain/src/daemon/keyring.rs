@@ -21,8 +21,8 @@ impl Daemon {
         self.login.as_ref().is_some_and(|login| login.keyring.unlocked())
     }
 
-    pub fn app_secrets(&self) -> Result<Vec<crate::vault::Item>, Fault> {
-        Ok(self.login.as_ref().ok_or(Fault::Unsupported)?.keyring.items()?.to_vec())
+    pub fn app_secrets(&self) -> Result<&[crate::vault::Item], Fault> {
+        self.login.as_ref().ok_or(Fault::Unsupported)?.keyring.items()
     }
 
     pub fn edit_app_secrets(

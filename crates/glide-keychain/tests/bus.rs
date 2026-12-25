@@ -36,8 +36,8 @@ fn private_bus() -> Option<Bus> {
     Some(Bus { child, address: address.trim().to_string() })
 }
 
-fn builder(bus: &Bus) -> zbus::blocking::connection::Builder<'_> {
-    zbus::blocking::connection::Builder::address(bus.address.as_str()).unwrap()
+fn builder(bus: &Bus) -> glide_bus::connection::Builder<'_> {
+    glide_bus::connection::Builder::address(bus.address.as_str()).unwrap()
 }
 
 fn temp(name: &str) -> PathBuf {
@@ -46,7 +46,7 @@ fn temp(name: &str) -> PathBuf {
     dir.join("keychain")
 }
 
-fn call(proxy: &zbus::blocking::Proxy<'_>, request: &Request) -> Response {
+fn call(proxy: &glide_bus::Proxy<'_>, request: &Request) -> Response {
     let reply: String = proxy.call("Call", &(serde_json::to_string(request).unwrap(),)).unwrap();
     serde_json::from_str(&reply).unwrap()
 }
@@ -66,7 +66,7 @@ fn the_passwords_app_manages_items_over_the_bus() {
     );
     let _server = bus::serve_on(builder(&bus), keychain).unwrap();
     let client = builder(&bus).build().unwrap();
-    let proxy = zbus::blocking::Proxy::new(&client, bus::BUS_NAME, bus::PATH, bus::INTERFACE).unwrap();
+    let proxy = glide_bus::Proxy::new(&client, bus::BUS_NAME, bus::PATH, bus::INTERFACE).unwrap();
 
     assert_eq!(call(&proxy, &Request::Status), Response::Status { exists: false, unlocked: false });
     assert_eq!(call(&proxy, &Request::Create { password: Hidden::new("pw".into()) }), Response::Done);
@@ -109,7 +109,7 @@ fn any_other_program_is_refused() {
     );
     let _server = bus::serve_on(builder(&bus), keychain).unwrap();
     let client = builder(&bus).build().unwrap();
-    let proxy = zbus::blocking::Proxy::new(&client, bus::BUS_NAME, bus::PATH, bus::INTERFACE).unwrap();
+    let proxy = glide_bus::Proxy::new(&client, bus::BUS_NAME, bus::PATH, bus::INTERFACE).unwrap();
     let refused = proxy.call::<_, _, String>("Call", &(r#"{"type":"status"}"#,)).unwrap_err();
     assert!(refused.to_string().contains("AccessDenied"), "{refused}");
 }

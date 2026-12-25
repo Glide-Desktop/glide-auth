@@ -1,5 +1,5 @@
-use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
-use rsa::BigUint;
+use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
+use rsa::BoxedUint;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
@@ -15,6 +15,7 @@ const PRIME: &str = concat!(
     "FFFFFFFFFFFFFFFF",
 );
 const BYTES: usize = 128;
+const BITS: u32 = 1024;
 
 type Encryptor = cbc::Encryptor<aes::Aes128>;
 type Decryptor = cbc::Decryptor<aes::Aes128>;
@@ -28,35 +29,44 @@ impl std::fmt::Debug for SessionKey {
     }
 }
 
-fn prime() -> BigUint {
-    BigUint::parse_bytes(PRIME.as_bytes(), 16).expect("the RFC 2409 group 2 prime parses")
+fn prime() -> BoxedUint {
+    BoxedUint::from_be_hex(PRIME, BITS).expect("the RFC 2409 group 2 prime parses")
 }
 
-fn padded(value: &BigUint) -> Zeroizing<Vec<u8>> {
-    let bytes = value.to_bytes_be();
-    let mut out = Zeroizing::new(vec![0u8; BYTES.saturating_sub(bytes.len())]);
-    out.extend_from_slice(&bytes);
-    out
+fn number(bytes: &[u8]) -> Option<BoxedUint> {
+    let start = bytes.iter().position(|byte| *byte != 0).unwrap_or(bytes.len());
+    BoxedUint::from_be_slice(&bytes[start..], BITS).ok()
+}
+
+/// `base ^ exponent` in the group, always `BYTES` long.
+fn power(base: &BoxedUint, exponent: &BoxedUint) -> Zeroizing<Vec<u8>> {
+    let prime = prime().to_odd().expect("the prime is odd");
+    Zeroizing::new(base.pow_mod(exponent, &prime).to_be_bytes().into_vec())
+}
+
+fn generator() -> BoxedUint {
+    BoxedUint::from_be_slice(&[2], BITS).expect("2 fits")
+}
+
+fn private() -> Option<BoxedUint> {
+    let mut bytes = Zeroizing::new([0u8; BYTES]);
+    getrandom::fill(bytes.as_mut()).ok()?;
+    number(bytes.as_ref())
 }
 
 #[must_use]
 pub fn agree(peer: &[u8]) -> Option<(Vec<u8>, SessionKey)> {
-    let prime = prime();
-    let peer = BigUint::from_bytes_be(peer);
-    let one = BigUint::from(1u8);
-    if peer.bits() == 0 || peer <= one || peer >= &prime - &one {
+    let peer = number(peer)?;
+    let one = number(&[1])?;
+    if peer <= one || peer >= prime().wrapping_sub(&one) {
         return None;
     }
-    let mut private = Zeroizing::new([0u8; BYTES]);
-    getrandom::fill(private.as_mut()).ok()?;
-    let exponent = BigUint::from_bytes_be(private.as_ref());
-    let public = BigUint::from(2u8).modpow(&exponent, &prime);
-    let shared = padded(&peer.modpow(&exponent, &prime));
-    Some((public.to_bytes_be(), derive(&shared)))
+    let exponent = private()?;
+    Some((power(&generator(), &exponent).to_vec(), derive(&power(&peer, &exponent))))
 }
 
 pub struct Client {
-    exponent: BigUint,
+    exponent: BoxedUint,
 }
 
 impl std::fmt::Debug for Client {
@@ -68,16 +78,14 @@ impl std::fmt::Debug for Client {
 impl Client {
     #[must_use]
     pub fn start() -> Option<(Self, Vec<u8>)> {
-        let mut private = Zeroizing::new([0u8; BYTES]);
-        getrandom::fill(private.as_mut()).ok()?;
-        let exponent = BigUint::from_bytes_be(private.as_ref());
-        let public = BigUint::from(2u8).modpow(&exponent, &prime()).to_bytes_be();
+        let exponent = private()?;
+        let public = power(&generator(), &exponent).to_vec();
         Some((Self { exponent }, public))
     }
 
     #[must_use]
-    pub fn finish(&self, server: &[u8]) -> SessionKey {
-        derive(&padded(&BigUint::from_bytes_be(server).modpow(&self.exponent, &prime())))
+    pub fn finish(&self, server: &[u8]) -> Option<SessionKey> {
+        Some(derive(&power(&number(server)?, &self.exponent)))
     }
 }
 
@@ -92,17 +100,14 @@ impl SessionKey {
     pub fn seal(&self, plain: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         let mut iv = [0u8; 16];
         getrandom::fill(&mut iv).ok()?;
-        let sealed = Encryptor::new(self.0.as_ref().into(), &iv.into()).encrypt_padded_vec_mut::<Pkcs7>(plain);
+        let sealed = Encryptor::new((&*self.0).into(), &iv.into()).encrypt_padded_vec::<Pkcs7>(plain);
         Some((iv.to_vec(), sealed))
     }
 
     #[must_use]
     pub fn open(&self, iv: &[u8], sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         let iv: [u8; 16] = iv.try_into().ok()?;
-        Decryptor::new(self.0.as_ref().into(), &iv.into())
-            .decrypt_padded_vec_mut::<Pkcs7>(sealed)
-            .ok()
-            .map(Zeroizing::new)
+        Decryptor::new((&*self.0).into(), &iv.into()).decrypt_padded_vec::<Pkcs7>(sealed).ok().map(Zeroizing::new)
     }
 }
 
@@ -114,7 +119,7 @@ mod tests {
     fn both_sides_reach_the_same_key_and_secrets_round_trip() {
         let (client, public) = Client::start().expect("client");
         let (server_public, server_key) = agree(&public).expect("a valid peer");
-        let client_key = client.finish(&server_public);
+        let client_key = client.finish(&server_public).expect("a valid answer");
         let (iv, sealed) = client_key.seal(b"chrome-key").expect("seal");
         assert_ne!(sealed, b"chrome-key");
         assert_eq!(server_key.open(&iv, &sealed).expect("open").as_slice(), b"chrome-key");
@@ -126,8 +131,8 @@ mod tests {
     fn values_outside_the_group_are_refused() {
         assert!(agree(&[]).is_none());
         assert!(agree(&[1]).is_none());
-        assert!(agree(&(prime() - BigUint::from(1u8)).to_bytes_be()).is_none());
-        assert!(agree(&prime().to_bytes_be()).is_none());
+        assert!(agree(&prime().wrapping_sub(number(&[1]).expect("1 fits")).to_be_bytes()).is_none());
+        assert!(agree(&prime().to_be_bytes()).is_none());
         assert!(SessionKey(Zeroizing::new([0u8; 16])).open(&[0u8; 3], &[0u8; 16]).is_none());
     }
 }

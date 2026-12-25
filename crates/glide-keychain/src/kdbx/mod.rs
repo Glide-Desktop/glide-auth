@@ -15,6 +15,13 @@ use crate::transfer::{ImportError, hidden, site_or_app};
 use crate::vault::{PastSecret, Secret, StoredCard, StoredField};
 
 const SIGNATURE: [u8; 4] = [0x03, 0xd9, 0xa2, 0x9a];
+const HEADER_END: u8 = 0;
+const HEADER_ROUNDS: u8 = 6;
+const HEADER_KDF: u8 = 11;
+const MAX_MEMORY: u64 = 2 << 30;
+/// Argon2 memory times passes, in bytes: a minute or two of work.
+const MAX_WORK: u64 = 128 << 30;
+const MAX_AES_ROUNDS: u64 = 500_000_000;
 const LEGACY_SEED: &str = "TOTP Seed";
 const LEGACY_SETTINGS: &str = "TOTP Settings";
 const EXTRA_URL: &str = "KP2A_URL";
@@ -36,7 +43,62 @@ pub fn is_kdbx(bytes: &[u8]) -> bool {
     bytes.starts_with(&SIGNATURE)
 }
 
+/// Whether the header asks for a key derivation this computer can do: the file may come from anyone.
+fn affordable(bytes: &[u8]) -> bool {
+    let number = |value: &[u8]| {
+        let mut wide = [0; 8];
+        let len = value.len().min(8);
+        wide[..len].copy_from_slice(&value[..len]);
+        u64::from_le_bytes(wide)
+    };
+    // KDBX 4 writes field lengths in four bytes, KDBX 3 in two.
+    let width = if bytes.get(10).is_some_and(|major| *major >= 4) { 4 } else { 2 };
+    let mut rest = bytes.get(12..).unwrap_or_default();
+    while let Some((kind, value, after)) = tagged(rest, width) {
+        rest = after;
+        match kind {
+            HEADER_END => break,
+            HEADER_ROUNDS if width == 2 && number(value) > MAX_AES_ROUNDS => return false,
+            HEADER_KDF if width == 4 => {
+                let (mut memory, mut passes) = (0, 0);
+                let mut entries = value.get(2..).unwrap_or_default();
+                while let Some((tag, name, after)) = tagged(entries, 4) {
+                    let Some((value, next)) = (tag != 0).then(|| sized(after, 4)).flatten() else { break };
+                    entries = next;
+                    match name {
+                        b"M" => memory = number(value),
+                        b"I" => passes = number(value),
+                        b"R" if number(value) > MAX_AES_ROUNDS => return false,
+                        b"P" if number(value) > 64 => return false,
+                        _ => {}
+                    }
+                    if memory > MAX_MEMORY || memory.saturating_mul(passes) > MAX_WORK {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn sized(bytes: &[u8], width: usize) -> Option<(&[u8], &[u8])> {
+    let mut len = [0; 4];
+    len[..width].copy_from_slice(bytes.get(..width)?);
+    let end = width.checked_add(u32::from_le_bytes(len) as usize)?;
+    Some((bytes.get(width..end)?, &bytes[end..]))
+}
+
+fn tagged(bytes: &[u8], width: usize) -> Option<(u8, &[u8], &[u8])> {
+    let (kind, rest) = bytes.split_first()?;
+    sized(rest, width).map(|(value, after)| (*kind, value, after))
+}
+
 pub(crate) fn open(bytes: &[u8], password: &str) -> Result<Database, ImportError> {
+    if !affordable(bytes) {
+        return Err(ImportError::Unsupported("this KeePass database asks for too much memory or time to open".into()));
+    }
     Database::parse(bytes, DatabaseKey::new().with_password(password)).map_err(|error| match error {
         DatabaseOpenError::Key(DatabaseKeyError::IncorrectKey) => ImportError::WrongPassword,
         DatabaseOpenError::UnsupportedVersion => {
@@ -250,6 +312,7 @@ fn record_of(entry: &EntryRef<'_>, folder: String, deleted: bool) -> Option<Reco
             expiry: get(CARD_EXPIRY).to_string(),
         }),
         passkeys,
+        partial: entry.attachments().next().is_some(),
     })
 }
 
@@ -463,6 +526,23 @@ mod tests {
         assert!(matches!(crate::transfer::parse_file(&garbage, true, None), Err(ImportError::Unsupported(_))));
         let csv = base64::engine::general_purpose::STANDARD.encode("name,password\nRouter,admin\n");
         assert_eq!(crate::transfer::parse_file(&csv, true, None).expect("csv").len(), 1);
+    }
+
+    const ARGON2: &[u8] = include_bytes!("../../tests/fixtures/argon2.kdbx");
+
+    #[test]
+    fn a_header_asking_for_absurd_key_stretching_is_refused_before_any_work() {
+        assert!(affordable(ARGON2) && affordable(&saved("door")));
+        for (name, value) in [(b'M', 1u64 << 40), (b'I', u64::MAX)] {
+            let mut file = ARGON2.to_vec();
+            let entry = [5, 1, 0, 0, 0, name, 8, 0, 0, 0];
+            let at = file.windows(entry.len()).position(|window| window == entry).expect("a KDF entry") + entry.len();
+            file[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            assert!(matches!(open(&file, "door"), Err(ImportError::Unsupported(_))));
+        }
+        let mut old = b"\x03\xd9\xa2\x9a\x67\xfb\x4b\xb5\x01\x00\x03\x00\x06\x08\x00".to_vec();
+        old.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(!affordable(&old), "KDBX 3 rounds are limited too");
     }
 
     #[test]

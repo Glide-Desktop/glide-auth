@@ -65,8 +65,8 @@ impl YuNetDetector {
         }
 
         let out = {
-            let session = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            run_session(&session, "input", [1, 3, INPUT, INPUT], input, &OUTPUTS, "YuNet")?
+            let mut session = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            run_session(&mut session, "input", [1, 3, INPUT, INPUT], input, &OUTPUTS, "YuNet")?
         };
 
         let mut candidates: Vec<DetectedFace> = Vec::new();

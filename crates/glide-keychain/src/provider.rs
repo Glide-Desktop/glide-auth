@@ -54,6 +54,8 @@ pub struct Record {
     pub history: Vec<PastSecret>,
     pub card: Option<StoredCard>,
     pub passkeys: Vec<Passkey>,
+    /// The item holds data a `Record` has no place for (attachments, identity details, an unknown type).
+    pub partial: bool,
 }
 
 impl Record {
@@ -156,6 +158,9 @@ pub trait Provider: std::marker::Send {
 
     fn save(&mut self, draft: &Draft, now: u64) -> Result<String, Fault>;
 
+    /// Saves new items in one go; returns how many were kept.
+    fn save_all(&mut self, drafts: &[Draft], now: u64) -> Result<usize, Fault>;
+
     fn trash(&mut self, id: &str, now: u64) -> Result<(), Fault>;
 
     fn restore(&mut self, id: &str) -> Result<(), Fault>;
@@ -205,6 +210,18 @@ pub trait Provider: std::marker::Send {
     }
 
     fn finish_sync(&mut self, _done: crate::bitwarden::SyncDone, _now: u64) {}
+
+    /// Prepares the server call for a save, trash, restore or purge, so it can run without the daemon lock.
+    /// `None` means the change is made (or queued) on this computer by the usual methods.
+    fn begin_change(
+        &mut self, _request: &glide_ipc::keychain::Request, _now: u64,
+    ) -> Option<crate::bitwarden::ChangeJob> {
+        None
+    }
+
+    fn finish_change(&mut self, _done: crate::bitwarden::ChangeDone, _now: u64) -> Result<String, Fault> {
+        Err(Fault::Unsupported)
+    }
 
     /// Prepares the server calls for a Resolve or send request, so they can run without the daemon lock.
     fn begin_remote(&mut self, _request: &glide_ipc::keychain::Request) -> Result<crate::bitwarden::Remote, Fault> {

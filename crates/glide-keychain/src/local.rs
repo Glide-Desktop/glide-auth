@@ -77,6 +77,7 @@ fn record(item: &Item) -> Record {
         history: item.history.clone(),
         card: item.card.clone(),
         passkeys: Vec::new(),
+        partial: false,
     }
 }
 
@@ -157,6 +158,23 @@ impl Local {
     }
 }
 
+fn put(open: &mut Open, draft: &Draft, now: u64) -> Result<String, Fault> {
+    let id = if let Some(existing) = &draft.item {
+        find(open, &existing.id)?.apply(draft, now);
+        existing.id.clone()
+    } else {
+        open.next_id += 1;
+        let mut record = Record { id: open.next_id.to_string(), created: now, ..Record::default() };
+        record.apply(draft, now);
+        open.records.push(record);
+        open.next_id.to_string()
+    };
+    if !draft.folder.trim().is_empty() && !open.folders.iter().any(|folder| folder == draft.folder.trim()) {
+        open.folders.push(draft.folder.trim().to_string());
+    }
+    Ok(id)
+}
+
 impl Provider for Local {
     fn vault(&self) -> Vault {
         Vault {
@@ -225,21 +243,15 @@ impl Provider for Local {
     }
 
     fn save(&mut self, draft: &Draft, now: u64) -> Result<String, Fault> {
+        self.transact(|open| put(open, draft, now))
+    }
+
+    fn save_all(&mut self, drafts: &[Draft], now: u64) -> Result<usize, Fault> {
         self.transact(|open| {
-            let id = if let Some(existing) = &draft.item {
-                find(open, &existing.id)?.apply(draft, now);
-                existing.id.clone()
-            } else {
-                open.next_id += 1;
-                let mut record = Record { id: open.next_id.to_string(), created: now, ..Record::default() };
-                record.apply(draft, now);
-                open.records.push(record);
-                open.next_id.to_string()
-            };
-            if !draft.folder.trim().is_empty() && !open.folders.iter().any(|folder| folder == draft.folder.trim()) {
-                open.folders.push(draft.folder.trim().to_string());
+            for draft in drafts {
+                put(open, draft, now)?;
             }
-            Ok(id)
+            Ok(drafts.len())
         })
     }
 

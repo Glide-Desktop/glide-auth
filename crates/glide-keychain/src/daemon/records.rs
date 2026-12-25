@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 
 use glide_ipc::keychain::{
-    Candidate, Card, Code, Detail, Field, Hidden, ItemKind, ItemRef, SecretKind, Summary, strength,
+    Candidate, Card, Code, Detail, Field, Hidden, ItemKind, ItemRef, Request, Response, SecretKind, Summary, strength,
 };
 
 use super::Daemon;
+use super::requests::failed;
+use crate::bitwarden::{ChangeDone, ChangeJob};
 use crate::provider::{Fault, Provider, Record};
 use crate::totp::Totp;
 
@@ -135,13 +137,41 @@ impl Daemon {
         found.into_iter().take(limit as usize).map(|(_, _, candidate)| candidate).collect()
     }
 
+    /// Starts a change whose server call `Service` runs without holding the daemon lock.
+    pub fn begin_change(&mut self, request: &Request) -> Option<(String, ChangeJob)> {
+        let vault = match request {
+            Request::Save { draft } => {
+                let target = if draft.vault.is_empty() { &self.default } else { &draft.vault };
+                if draft.item.as_ref().is_some_and(|item| item.vault != *target) {
+                    return None;
+                }
+                target
+            }
+            Request::Trash { item } | Request::Restore { item } | Request::Purge { item } => &item.vault,
+            _ => return None,
+        }
+        .clone();
+        let now = (self.clock)();
+        let job = self.provider_mut(&vault).ok()?.begin_change(request, now)?;
+        Some((vault, job))
+    }
+
+    pub fn finish_change(&mut self, vault: &str, saved: bool, done: ChangeDone) -> Response {
+        let now = (self.clock)();
+        match self.provider_mut(vault).and_then(|provider| provider.finish_change(done, now)) {
+            Ok(id) if saved => Response::Saved { item: ItemRef::new(vault, id) },
+            Ok(_) => Response::Done,
+            Err(fault) => failed(fault),
+        }
+    }
+
     pub(super) fn save(&mut self, draft: &glide_ipc::keychain::Draft) -> Result<ItemRef, Fault> {
         let at = (self.clock)();
         let target = if draft.vault.is_empty() { self.default.clone() } else { draft.vault.clone() };
         match &draft.item {
             Some(existing) if existing.vault != target => {
                 let mut record = self.record(existing)?.clone();
-                if !record.passkeys.is_empty() {
+                if record.partial || !record.passkeys.is_empty() {
                     return Err(Fault::Unsupported);
                 }
                 record.apply(draft, at);

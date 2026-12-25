@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::api::{ApiError, list, text};
 use super::session::Session;
@@ -10,10 +10,23 @@ pub const NEW_PREFIX: &str = "new:";
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum Pending {
-    Save { id: String, body: Value, base: Option<String> },
-    Trash { id: String },
-    Restore { id: String },
-    Purge { id: String },
+    Save {
+        id: String,
+        body: Value,
+        base: Option<String>,
+        /// The encrypted name of a folder the server does not have yet; it is made before the item is sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
+    },
+    Trash {
+        id: String,
+    },
+    Restore {
+        id: String,
+    },
+    Purge {
+        id: String,
+    },
 }
 
 impl Pending {
@@ -28,7 +41,7 @@ impl Pending {
     pub fn renamed(self, names: &HashMap<String, String>) -> Self {
         let rename = |id: String| names.get(&id).cloned().unwrap_or(id);
         match self {
-            Self::Save { id, body, base } => Self::Save { id: rename(id), body, base },
+            Self::Save { id, body, base, folder } => Self::Save { id: rename(id), body, base, folder },
             Self::Trash { id } => Self::Trash { id: rename(id) },
             Self::Restore { id } => Self::Restore { id: rename(id) },
             Self::Purge { id } => Self::Purge { id: rename(id) },
@@ -60,13 +73,13 @@ pub fn normalize(queue: Vec<Pending>) -> Vec<Pending> {
         if purged_new.iter().any(|id| id == pending.id()) {
             continue;
         }
-        if let Pending::Save { id, body, base } = pending {
+        if let Pending::Save { id, body, base, folder } = pending {
             let earlier = out.iter().position(|known| matches!(known, Pending::Save { id: other, .. } if *other == id));
             let base = match earlier.map(|index| out.remove(index)) {
                 Some(Pending::Save { base: first, .. }) => first,
                 _ => base,
             };
-            out.push(Pending::Save { id, body, base });
+            out.push(Pending::Save { id, body, base, folder });
         } else {
             out.push(pending);
         }
@@ -86,24 +99,50 @@ pub struct Flushed {
     pub stale: bool,
 }
 
-pub fn push(session: &mut Session, pending: &Pending, now: u64) -> Result<Option<String>, ApiError> {
-    let created = |item: Value| text(&item, "id").map(str::to_string);
+/// Gives a waiting save the id of its folder, making the folder on the server when `known` has none by that name.
+fn place(
+    session: &mut Session, pending: &mut Pending, known: &mut HashMap<String, String>, now: u64,
+) -> Result<Option<Value>, ApiError> {
+    let Pending::Save { body, folder: Some(sealed), .. } = pending else {
+        return Ok(None);
+    };
+    let name = session.user().decrypt_text(sealed).map_err(|error| ApiError::Rejected(error.to_string()))?;
+    let mut created = None;
+    let id = if let Some(id) = known.get(&name) {
+        id.clone()
+    } else {
+        let request = json!({ "name": sealed });
+        let folder = session.call(now, |client, token| client.post("/folders", token, &request))?;
+        let id = text(&folder, "id").ok_or_else(|| ApiError::Rejected("the folder was not made".into()))?.to_string();
+        known.insert(name, id.clone());
+        created = Some(folder);
+        id
+    };
+    if let Some(body) = body.as_object_mut() {
+        body.insert("folderId".into(), json!(id));
+    }
+    if let Pending::Save { folder, .. } = pending {
+        *folder = None;
+    }
+    Ok(created)
+}
+
+/// Sends one change and returns the item as the server now has it, for the calls that answer with one.
+pub fn push(session: &mut Session, pending: &Pending, now: u64) -> Result<Value, ApiError> {
     match pending {
         Pending::Save { id, body, .. } if is_new(id) => {
-            session.call(now, |client, token| client.post("/ciphers", token, body)).map(created)
+            session.call(now, |client, token| client.post("/ciphers", token, body))
         }
         Pending::Save { id, body, .. } => {
-            session.call(now, |client, token| client.put(&format!("/ciphers/{id}"), token, Some(body))).map(|_| None)
+            session.call(now, |client, token| client.put(&format!("/ciphers/{id}"), token, Some(body)))
         }
         Pending::Trash { id } => {
-            session.call(now, |client, token| client.put(&format!("/ciphers/{id}/delete"), token, None)).map(|_| None)
+            session.call(now, |client, token| client.put(&format!("/ciphers/{id}/delete"), token, None))
         }
         Pending::Restore { id } => {
-            session.call(now, |client, token| client.put(&format!("/ciphers/{id}/restore"), token, None)).map(|_| None)
+            session.call(now, |client, token| client.put(&format!("/ciphers/{id}/restore"), token, None))
         }
-        Pending::Purge { id } => {
-            session.call(now, |client, token| client.delete(&format!("/ciphers/{id}"), token)).map(|_| None)
-        }
+        Pending::Purge { id } => session.call(now, |client, token| client.delete(&format!("/ciphers/{id}"), token)),
     }
 }
 
@@ -119,13 +158,13 @@ pub fn rebase<S: std::hash::BuildHasher>(
     queue
         .into_iter()
         .map(|pending| match pending {
-            Pending::Save { id, mut body, base: Some(_) } if touched.contains(&id) => {
+            Pending::Save { id, mut body, base: Some(_), folder } if touched.contains(&id) => {
                 let current = revisions.get(id.as_str()).and_then(|item| item.get("revisionDate")).cloned();
                 if let Some(object) = body.as_object_mut() {
                     object.insert("lastKnownRevisionDate".into(), current.clone().unwrap_or(Value::Null));
                 }
                 let base = current.as_ref().and_then(Value::as_str).map(str::to_string);
-                Pending::Save { id, body, base }
+                Pending::Save { id, body, base, folder }
             }
             other => other,
         })
@@ -137,8 +176,15 @@ pub fn flush(session: &mut Session, queue: Vec<Pending>, server: &Value, now: u6
     let mut flushed = Flushed::default();
     let mut refused: Vec<String> = Vec::new();
     let mut blocked = false;
+    let mut folders: HashMap<String, String> = list(server, "folders")
+        .iter()
+        .filter_map(|folder| {
+            let name = session.user().decrypt_text(text(folder, "name")?).ok()?;
+            Some((name, text(folder, "id")?.to_string()))
+        })
+        .collect();
     for pending in normalize(queue) {
-        let pending = pending.renamed(&flushed.renamed);
+        let mut pending = pending.renamed(&flushed.renamed);
         if refused.iter().any(|id| id == pending.id()) {
             continue;
         }
@@ -146,19 +192,22 @@ pub fn flush(session: &mut Session, queue: Vec<Pending>, server: &Value, now: u6
             flushed.kept.push(pending);
             continue;
         }
-        if let Pending::Save { id, body, base: Some(base) } = &pending
+        let placed = place(session, &mut pending, &mut folders, now);
+        if placed.is_ok()
+            && let Pending::Save { id, body, base: Some(base), .. } = &pending
             && let Some(current) = revisions.get(id.as_str())
             && text(current, "revisionDate") != Some(base.as_str())
         {
             flushed.clashes.push(StoredClash { id: id.clone(), body: body.clone(), server: (*current).clone() });
             continue;
         }
-        match push(session, &pending, now) {
-            Ok(created) => {
+        match placed.and_then(|_| push(session, &pending, now)) {
+            Ok(item) => {
                 flushed.pushed += 1;
-                let id = created.clone().unwrap_or_else(|| pending.id().to_string());
-                if let Some(created) = created {
-                    flushed.renamed.insert(pending.id().to_string(), created);
+                let mut id = pending.id().to_string();
+                if let Some(created) = text(&item, "id").filter(|_| is_new(&id)) {
+                    flushed.renamed.insert(id, created.to_string());
+                    id = created.to_string();
                 }
                 flushed.touched.insert(id);
             }
@@ -191,6 +240,34 @@ pub fn flush(session: &mut Session, queue: Vec<Pending>, server: &Value, now: u6
 
 pub fn fetch(session: &mut Session, now: u64) -> Result<Value, ApiError> {
     session.call(now, |client, token| client.get("/sync?excludeDomains=true", token))
+}
+
+/// One change to send at once, while the daemon is not locked.
+#[derive(Debug)]
+pub struct ChangeJob {
+    pub session: Session,
+    pub pending: Pending,
+    pub now: u64,
+}
+
+#[derive(Debug)]
+pub struct ChangeDone {
+    pub session: Session,
+    pub pending: Pending,
+    pub folder: Option<Value>,
+    pub result: Result<Value, ApiError>,
+}
+
+impl ChangeJob {
+    #[must_use]
+    pub fn run(self) -> ChangeDone {
+        let Self { mut session, mut pending, now } = self;
+        let (folder, result) = match place(&mut session, &mut pending, &mut HashMap::new(), now) {
+            Ok(folder) => (folder, push(&mut session, &pending, now)),
+            Err(error) => (None, Err(error)),
+        };
+        ChangeDone { session, pending, folder, result }
+    }
 }
 
 #[derive(Debug)]
@@ -231,12 +308,10 @@ impl SyncJob {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     fn save(id: &str, base: Option<&str>, tag: u8) -> Pending {
-        Pending::Save { id: id.into(), body: json!({ "tag": tag }), base: base.map(str::to_string) }
+        Pending::Save { id: id.into(), body: json!({ "tag": tag }), base: base.map(str::to_string), folder: None }
     }
 
     #[test]
@@ -263,6 +338,12 @@ mod tests {
         assert_eq!(body["lastKnownRevisionDate"], json!("r2"), "the server checks the body's revision too");
         assert_eq!(rebased[1], save("b", Some("r8"), 2), "an id this sync did not touch keeps its base");
         assert_eq!(rebased[2], save("new:c", None, 3));
+    }
+
+    #[test]
+    fn a_queue_saved_before_folders_waited_in_it_still_loads() {
+        let old = r#"{"op":"save","id":"a","body":{"tag":1},"base":"r1"}"#;
+        assert_eq!(serde_json::from_str::<Pending>(old).expect("json"), save("a", Some("r1"), 1));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use sha1::{Digest, Sha1};
@@ -39,12 +40,15 @@ pub fn check(
 }
 
 pub fn fetch_range(prefix: &str) -> Result<String, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
-        .user_agent(concat!("Glide-Passwords/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into();
-    agent
+    // One agent for every prefix, so a check of many passwords reuses its connection.
+    static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .user_agent(concat!("Glide-Passwords/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .into()
+    });
+    AGENT
         .get(&format!("{RANGE_URL}{prefix}"))
         .header("Add-Padding", "true")
         .call()

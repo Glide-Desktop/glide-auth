@@ -148,6 +148,7 @@ pub fn record<S: std::hash::BuildHasher>(
         created: date(raw, "creationDate").or_else(|| date(raw, "revisionDate")).unwrap_or(0),
         modified: date(raw, "revisionDate").unwrap_or(0),
         deleted: date(raw, "deletedDate"),
+        partial: holds_more(raw),
         ..Record::default()
     };
     if let Some(login) = field(raw, "login").filter(|login| login.is_object()) {
@@ -205,6 +206,17 @@ pub fn record<S: std::hash::BuildHasher>(
         });
     }
     Ok(record)
+}
+
+/// Whether the item has parts that `record` leaves out, so a copy made from the record would lose them.
+fn holds_more(raw: &Value) -> bool {
+    let filled = |name: &str| {
+        field(raw, name).and_then(Value::as_object).is_some_and(|parts| parts.values().any(|part| !part.is_null()))
+    };
+    !is_known_type(number(raw, "type"))
+        || filled("identity")
+        || !list(raw, "attachments").is_empty()
+        || list(raw, "fields").iter().any(|entry| number(entry, "type") == Some(3))
 }
 
 fn sealed(key: &SymmetricKey, value: &str) -> Result<Value, CryptoError> {
@@ -329,6 +341,16 @@ mod tests {
             history: vec![PastSecret { secret: Secret::new(b"old".to_vec()), until: 1_704_371_696 }],
             ..Record::default()
         }
+    }
+
+    #[test]
+    fn items_with_parts_a_record_cannot_hold_are_marked() {
+        assert!(!holds_more(&json!({ "type": 1, "attachments": null, "identity": null })));
+        assert!(!holds_more(&json!({ "type": 4, "identity": { "firstName": null } })));
+        assert!(holds_more(&json!({ "type": 4, "identity": { "firstName": "2.x" } })));
+        assert!(holds_more(&json!({ "type": 5, "sshKey": {} })));
+        assert!(holds_more(&json!({ "type": 1, "attachments": [{ "id": "a" }] })));
+        assert!(holds_more(&json!({ "type": 1, "fields": [{ "type": 3 }] })));
     }
 
     #[test]

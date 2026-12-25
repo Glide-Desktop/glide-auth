@@ -82,21 +82,21 @@ fn run(server: &str, kdf: Kdf, tag: &str) {
     let (home, other) = (dir(&format!("{tag}-a")), dir(&format!("{tag}-b")));
     let mut laptop = Bitwarden::login(&home, &login(server, &email), now()).expect("login");
     assert!(matches!(laptop.vault().sync, SyncState::Synced { .. }), "{:?}", laptop.vault().sync);
-    let id = laptop.save(&draft(None, None, "GitHub", "first"), now()).expect("save");
+    let id = laptop.save_now(&draft(None, None, "GitHub", "first"), now()).expect("save");
     assert!(!id.starts_with("new:"), "an online save gets the server's id");
     assert_eq!(laptop.folders().expect("folders"), ["Робота"], "the folder was created on the server");
 
     let mut phone = Bitwarden::login(&other, &login(server, &email), now()).expect("second device");
     assert_eq!(password_of(&phone, &id), "first", "the second device decrypts what the first saved");
-    phone.save(&draft(Some(&phone), Some(&id), "GitHub", "from the phone"), now()).expect("edit");
+    phone.save_now(&draft(Some(&phone), Some(&id), "GitHub", "from the phone"), now()).expect("edit");
     sync(&mut laptop);
     assert_eq!(password_of(&laptop, &id), "from the phone", "a sync brings the other device's edit");
 
     let job = laptop.prepare_sync(true, now()).expect("job");
-    laptop.save(&draft(Some(&laptop), Some(&id), "GitHub", "from the laptop"), now()).expect("queued");
+    laptop.save_now(&draft(Some(&laptop), Some(&id), "GitHub", "from the laptop"), now()).expect("queued");
     laptop.apply_sync(job.run(now()), now());
     std::thread::sleep(std::time::Duration::from_millis(1100));
-    phone.save(&draft(Some(&phone), Some(&id), "GitHub", "phone again"), now()).expect("edit");
+    phone.save_now(&draft(Some(&phone), Some(&id), "GitHub", "phone again"), now()).expect("edit");
     sync(&mut laptop);
     let conflicts = laptop.conflicts();
     assert_eq!(conflicts.len(), 1, "an edit made against an older revision is a conflict");
@@ -130,11 +130,11 @@ fn run(server: &str, kdf: Kdf, tag: &str) {
     assert!(!laptop.edit_send(&send.id, &draft, false).expect("drop the password").has_password);
     laptop.delete_send(&send.id).expect("delete send");
 
-    laptop.trash(&id, now()).expect("trash");
+    laptop.trash_now(&id, now()).expect("trash");
     sync(&mut phone);
     assert!(phone.records().expect("records").iter().any(|record| record.id == id && record.deleted.is_some()));
-    laptop.restore(&id).expect("restore");
-    laptop.purge(&id).expect("purge");
+    laptop.restore_now(&id).expect("restore");
+    laptop.purge_now(&id).expect("purge");
     sync(&mut phone);
     assert!(phone.records().expect("records").iter().all(|record| record.id != id));
 
@@ -154,12 +154,18 @@ fn two_step(server: &str) {
     let hash = crypto::master_password_hash(&master, PASSWORD.as_bytes());
     let request = json!({ "masterPasswordHash": hash });
     let offered = vault
+        .opened_mut()
+        .expect("open")
+        .session
         .call(now(), |client, token| client.post("/two-factor/get-authenticator", token, &request))
         .expect("authenticator key");
     let key = super::api::text(&offered, "key").expect("key").to_string();
     let totp = crate::totp::Totp::parse(&key).expect("a base32 key");
     let enable = json!({ "key": key, "token": totp.code_at(now()), "masterPasswordHash": hash });
     vault
+        .opened_mut()
+        .expect("open")
+        .session
         .call(now(), |client, token| client.put("/two-factor/authenticator", token, Some(&enable)))
         .expect("two-step login turned on");
 

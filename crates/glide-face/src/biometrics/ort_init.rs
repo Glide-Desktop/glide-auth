@@ -1,12 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use ort::environment::Environment;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 
 use super::BiometricError;
 
-static ORT_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+static ORT_INIT: OnceLock<Result<Environment, String>> = OnceLock::new();
 
 const SYSTEM_LIBRARIES: [&str; 4] = [
     "/usr/lib/glide/face/libonnxruntime.so",
@@ -28,7 +29,7 @@ pub fn library() -> Option<PathBuf> {
     library_candidates().into_iter().find(|candidate| candidate.exists())
 }
 
-pub fn init_ort() -> Result<(), BiometricError> {
+pub fn init_ort() -> Result<&'static Environment, BiometricError> {
     ORT_INIT
         .get_or_init(|| {
             let Some(lib) = library() else {
@@ -37,8 +38,10 @@ pub fn init_ort() -> Result<(), BiometricError> {
             let lib = lib.to_string_lossy().to_string();
             let previous = std::panic::take_hook();
             std::panic::set_hook(Box::new(|_| {}));
-            let result =
-                std::panic::catch_unwind(|| ort::init_from(lib.clone()).with_name("glide-face").commit().map(|_| ()));
+            let result = std::panic::catch_unwind(|| {
+                let builder = ort::init_from(&lib).map_err(|e| e.to_string())?;
+                builder.with_name("glide-face").build().map_err(|e| e.to_string())
+            });
             std::panic::set_hook(previous);
             match result {
                 Ok(r) => r.map_err(|e| format!("failed to initialize ONNX Runtime environment: {e}")),
@@ -52,31 +55,28 @@ pub fn init_ort() -> Result<(), BiometricError> {
                 }
             }
         })
-        .clone()
-        .map_err(BiometricError::Init)
+        .as_ref()
+        .map_err(|e| BiometricError::Init(e.clone()))
 }
 
 pub fn build_session(model: &[u8], name: &str) -> Result<Session, BiometricError> {
-    init_ort()?;
-    let wrap = |e: ort::Error| BiometricError::Init(format!("failed to create {name} session: {e}"));
-    Session::builder()
-        .map_err(wrap)?
-        .with_optimization_level(GraphOptimizationLevel::Level2)
-        .map_err(wrap)?
-        .with_intra_threads(2)
-        .map_err(wrap)?
-        .with_inter_threads(1)
-        .map_err(wrap)?
-        .commit_from_memory(model)
-        .map_err(wrap)
+    let environment = init_ort()?;
+    let build = || -> ort::Result<Session> {
+        Session::builder(environment)?
+            .with_optimization_level(GraphOptimizationLevel::Level2)?
+            .with_intra_threads(2)?
+            .with_inter_threads(1)?
+            .commit_from_memory(model)
+    };
+    build().map_err(|e| BiometricError::Init(format!("failed to create {name} session: {e}")))
 }
 
 pub fn run_session(
-    session: &Session, input_name: &str, shape: [usize; 4], data: Vec<f32>, outputs: &[&str], model: &str,
+    session: &mut Session, input_name: &str, shape: [usize; 4], data: Vec<f32>, outputs: &[&str], model: &str,
 ) -> Result<Vec<Vec<f32>>, BiometricError> {
     let wrap = |e: ort::Error| BiometricError::Inference(format!("{model} inference failed: {e}"));
     let tensor = ort::value::Tensor::from_array((shape.to_vec(), data.into_boxed_slice())).map_err(wrap)?;
-    let inputs = ort::inputs![input_name => tensor].map_err(wrap)?;
+    let inputs = ort::inputs![input_name => tensor];
     let result = session.run(inputs).map_err(wrap)?;
     outputs
         .iter()
@@ -84,7 +84,7 @@ pub fn run_session(
             let value = result
                 .get(*name)
                 .ok_or_else(|| BiometricError::Inference(format!("{model}: missing output {name}")))?;
-            let (_, slice) = value.try_extract_raw_tensor::<f32>().map_err(wrap)?;
+            let (_, slice) = value.try_extract_tensor::<f32>().map_err(wrap)?;
             Ok(slice.to_vec())
         })
         .collect()

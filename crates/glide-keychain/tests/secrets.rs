@@ -9,7 +9,7 @@ use glide_keychain::daemon::Daemon;
 use glide_keychain::secrets::{self, BUS_NAME, ROOT, Secrets};
 use glide_keychain::service::Service;
 use glide_keychain::vault::Params;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 const FAST: Params = Params { memory_kib: 64, passes: 1, lanes: 1 };
 const SERVICE: &str = "org.freedesktop.Secret.Service";
@@ -42,8 +42,8 @@ fn private_bus() -> Option<Bus> {
     Some(Bus { child, address: address.trim().to_string() })
 }
 
-fn connect(bus: &Bus) -> zbus::blocking::Connection {
-    zbus::blocking::connection::Builder::address(bus.address.as_str()).unwrap().build().unwrap()
+fn connect(bus: &Bus) -> glide_bus::Connection {
+    glide_bus::connection::Builder::address(bus.address.as_str()).unwrap().build().unwrap()
 }
 
 fn temp(name: &str) -> PathBuf {
@@ -55,8 +55,8 @@ fn temp(name: &str) -> PathBuf {
 type Found = (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>);
 type SecretValue = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
 
-fn proxy<'a>(client: &'a zbus::blocking::Connection, at: &'a str, interface: &'a str) -> zbus::blocking::Proxy<'a> {
-    zbus::blocking::Proxy::new(client, BUS_NAME, at, interface).unwrap()
+fn proxy<'a>(client: &'a glide_bus::Connection, at: &'a str, interface: &'a str) -> glide_bus::Proxy<'a> {
+    glide_bus::Proxy::new(client, BUS_NAME, at, interface).unwrap()
 }
 
 fn chrome() -> HashMap<&'static str, &'static str> {
@@ -64,11 +64,11 @@ fn chrome() -> HashMap<&'static str, &'static str> {
 }
 
 fn create(
-    collection: &zbus::blocking::Proxy<'_>, session: &OwnedObjectPath, value: &[u8],
+    collection: &glide_bus::Proxy<'_>, session: &OwnedObjectPath, value: &[u8],
 ) -> (OwnedObjectPath, OwnedObjectPath) {
-    let mut properties: HashMap<&str, Value<'_>> = HashMap::new();
-    properties.insert("org.freedesktop.Secret.Item.Label", Value::from("Chrome Safe Storage"));
-    properties.insert("org.freedesktop.Secret.Item.Attributes", Value::from(chrome()));
+    let mut properties: HashMap<&str, Variant<'_>> = HashMap::new();
+    properties.insert("org.freedesktop.Secret.Item.Label", Variant::from("Chrome Safe Storage"));
+    properties.insert("org.freedesktop.Secret.Item.Attributes", Variant::from(chrome()));
     let secret = (session.clone(), Vec::<u8>::new(), value.to_vec(), "text/plain");
     collection.call("CreateItem", &(properties, secret, true)).unwrap()
 }
@@ -126,7 +126,7 @@ fn libsecret_stores_and_finds_a_secret_without_any_vault_or_password() {
 
 fn serve(
     bus: &Bus, service: &Arc<Service>, path: &std::path::Path, events: glide_keychain::service::Events,
-) -> zbus::blocking::Connection {
+) -> glide_bus::Connection {
     let server = connect(bus);
     let store = Secrets::new(Arc::clone(service), events, secrets::index::path_beside(path));
     secrets::serve(&server, &store).unwrap();
@@ -151,7 +151,8 @@ fn a_keyring_wrapped_by_the_login_password_waits_for_it_and_a_closed_island_answ
     let _first_server = serve(&first, &service, &path, Arc::new(|_| {}));
     let client = connect(&first);
     let root = proxy(&client, ROOT, SERVICE);
-    let (_, session): (OwnedValue, OwnedObjectPath) = root.call("OpenSession", &("plain", Value::from(""))).unwrap();
+    let (_, session): (OwnedVariant, OwnedObjectPath) =
+        root.call("OpenSession", &("plain", Variant::from(""))).unwrap();
     let collection = proxy(&client, "/org/freedesktop/secrets/collection/login", COLLECTION);
     let (item, _) = create(&collection, &session, b"chrome-key-0451");
     assert_eq!(service.handle(Request::LoginPassword { password: Hidden::new("login-pw".into()) }), Response::Done);
@@ -165,7 +166,8 @@ fn a_keyring_wrapped_by_the_login_password_waits_for_it_and_a_closed_island_answ
     let _second_server = serve(&second, &restarted, &path, Arc::new(move |event| seen.lock().unwrap().push(event)));
     let client = connect(&second);
     let root = proxy(&client, ROOT, SERVICE);
-    let (_, session): (OwnedValue, OwnedObjectPath) = root.call("OpenSession", &("plain", Value::from(""))).unwrap();
+    let (_, session): (OwnedVariant, OwnedObjectPath) =
+        root.call("OpenSession", &("plain", Variant::from(""))).unwrap();
     let found: Found = root.call("SearchItems", &(chrome(),)).unwrap();
     assert_eq!(found, (Vec::new(), vec![item.clone()]), "after a restart the wrapped keyring waits for the login");
 
@@ -179,7 +181,7 @@ fn a_keyring_wrapped_by_the_login_password_waits_for_it_and_a_closed_island_answ
     )));
     let asked = std::time::Instant::now();
     assert_eq!(restarted.handle(Request::PromptClosed), Response::Done);
-    let (dismissed, _): (bool, OwnedValue) = completed.next().unwrap().body().deserialize().unwrap();
+    let (dismissed, _): (bool, OwnedVariant) = completed.next().unwrap().body().deserialize().unwrap();
     assert!(
         dismissed && asked.elapsed() < std::time::Duration::from_secs(5),
         "a closed island never keeps a program waiting"
@@ -204,13 +206,14 @@ fn a_clients_sessions_go_away_with_the_client() {
     let _server = serve(&bus, &service, &path, Arc::new(|_| {}));
     let stays = connect(&bus);
     let stays_root = proxy(&stays, ROOT, SERVICE);
-    let (_, kept): (OwnedValue, OwnedObjectPath) = stays_root.call("OpenSession", &("plain", Value::from(""))).unwrap();
+    let (_, kept): (OwnedVariant, OwnedObjectPath) =
+        stays_root.call("OpenSession", &("plain", Variant::from(""))).unwrap();
 
     let leaver = connect(&bus);
     let leaving: OwnedObjectPath = {
         let root = proxy(&leaver, ROOT, SERVICE);
-        let (_, session): (OwnedValue, OwnedObjectPath) =
-            root.call("OpenSession", &("plain", Value::from(""))).unwrap();
+        let (_, session): (OwnedVariant, OwnedObjectPath) =
+            root.call("OpenSession", &("plain", Variant::from(""))).unwrap();
         let known = stays_root.call::<_, _, HashMap<OwnedObjectPath, SecretValue>>(
             "GetSecrets",
             &(Vec::<OwnedObjectPath>::new(), session.clone()),
@@ -237,7 +240,7 @@ fn a_clients_sessions_go_away_with_the_client() {
     let still: HashMap<OwnedObjectPath, SecretValue> =
         stays_root.call("GetSecrets", &(Vec::<OwnedObjectPath>::new(), kept)).unwrap();
     assert!(still.is_empty(), "a client that stays keeps its session");
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 #[test]
@@ -251,11 +254,12 @@ fn programs_store_and_read_secrets_that_stay_encrypted() {
     let client = connect(&bus);
     let root = proxy(&client, ROOT, SERVICE);
 
-    let refused = root.call::<_, _, (OwnedValue, OwnedObjectPath)>("OpenSession", &(DH, Value::from(vec![1u8])));
+    let refused = root.call::<_, _, (OwnedVariant, OwnedObjectPath)>("OpenSession", &(DH, Variant::from(vec![1u8])));
     assert!(refused.unwrap_err().to_string().contains("InvalidArgs"), "a public key outside the group is refused");
-    let unknown = root.call::<_, _, (OwnedValue, OwnedObjectPath)>("OpenSession", &("rot13", Value::from("")));
+    let unknown = root.call::<_, _, (OwnedVariant, OwnedObjectPath)>("OpenSession", &("rot13", Variant::from("")));
     assert!(unknown.unwrap_err().to_string().contains("NotSupported"));
-    let (_, session): (OwnedValue, OwnedObjectPath) = root.call("OpenSession", &("plain", Value::from(""))).unwrap();
+    let (_, session): (OwnedVariant, OwnedObjectPath) =
+        root.call("OpenSession", &("plain", Variant::from(""))).unwrap();
     let alias: OwnedObjectPath = root.call("ReadAlias", &("default",)).unwrap();
     let collection = proxy(&client, alias.as_str(), COLLECTION);
 
@@ -270,9 +274,9 @@ fn programs_store_and_read_secrets_that_stay_encrypted() {
     assert_eq!(secrets[&item].2, b"chrome-key-0451");
 
     let (dh, public) = secrets::session::Client::start().unwrap();
-    let (reply, sealed_session): (OwnedValue, OwnedObjectPath) =
-        root.call("OpenSession", &(DH, Value::from(public))).unwrap();
-    let key = dh.finish(&Vec::<u8>::try_from(reply).unwrap());
+    let (reply, sealed_session): (OwnedVariant, OwnedObjectPath) =
+        root.call("OpenSession", &(DH, Variant::from(public))).unwrap();
+    let key = dh.finish(&Vec::<u8>::try_from(reply).unwrap()).unwrap();
     let (iv, value): (Vec<u8>, Vec<u8>) = {
         let secrets: HashMap<OwnedObjectPath, SecretValue> =
             root.call("GetSecrets", &(vec![item.clone()], sealed_session.clone())).unwrap();

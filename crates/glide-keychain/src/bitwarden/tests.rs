@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use glide_ipc::keychain::{Draft, Hidden, ItemKind, ItemRef, Keep, Login, SyncState};
+use glide_ipc::keychain::{Draft, Hidden, ItemKind, ItemRef, Keep, Login, Request, SyncState};
 
 use super::Bitwarden;
 use super::api::text;
@@ -8,6 +8,34 @@ use super::fake::{EMAIL, PASSWORD, Server};
 use crate::provider::{Fault, Provider};
 
 const NOW: u64 = 1_800_000_000;
+
+/// Changes made the way `Service` makes them: at once when the server can be asked, queued otherwise.
+impl Bitwarden {
+    fn send(&mut self, request: &Request) -> Option<Result<String, Fault>> {
+        let job = self.start_change(request, NOW)?;
+        Some(self.end_change(job.run(), NOW))
+    }
+
+    fn item(&self, id: &str) -> ItemRef {
+        ItemRef::new(self.vault().id, id)
+    }
+
+    pub(super) fn save_now(&mut self, draft: &Draft, now: u64) -> Result<String, Fault> {
+        self.send(&Request::Save { draft: Box::new(draft.clone()) }).unwrap_or_else(|| self.save(draft, now))
+    }
+
+    pub(super) fn trash_now(&mut self, id: &str, now: u64) -> Result<(), Fault> {
+        self.send(&Request::Trash { item: self.item(id) }).map_or_else(|| self.trash(id, now), |done| done.map(drop))
+    }
+
+    pub(super) fn restore_now(&mut self, id: &str) -> Result<(), Fault> {
+        self.send(&Request::Restore { item: self.item(id) }).map_or_else(|| self.restore(id), |done| done.map(drop))
+    }
+
+    pub(super) fn purge_now(&mut self, id: &str) -> Result<(), Fault> {
+        self.send(&Request::Purge { item: self.item(id) }).map_or_else(|| self.purge(id), |done| done.map(drop))
+    }
+}
 
 fn dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("glide-bitwarden-{name}-{}", std::process::id()));
@@ -64,7 +92,7 @@ fn a_login_keeps_only_ciphertext_on_the_server_and_on_disk() {
     let home = dir("login");
     let mut vault = Bitwarden::login(&home, &login(&server), NOW).expect("login");
     assert_eq!(vault.vault().name, "Робота");
-    let id = vault.save(&draft("GitHub", "c7#Vq2!mWx9tLp4Rz8"), NOW).expect("save");
+    let id = vault.save_now(&draft("GitHub", "c7#Vq2!mWx9tLp4Rz8"), NOW).expect("save");
     assert!(!id.starts_with("new:"), "an online save gets the server's id");
     let stored = serde_json::to_string(&server.state.lock().expect("state").ciphers).expect("json");
     assert!(!stored.contains("GitHub") && !stored.contains("c7#Vq2"), "the server sees only ciphertext");
@@ -108,12 +136,12 @@ fn offline_changes_queue_and_reach_the_server_with_its_ids() {
     let server = Server::start();
     let home = dir("offline");
     let mut vault = Bitwarden::login(&home, &login(&server), NOW).expect("login");
-    let kept = vault.save(&draft("Router", "admin123"), NOW).expect("save");
+    let kept = vault.save_now(&draft("Router", "admin123"), NOW).expect("save");
     server.go_offline(true);
-    let fresh = vault.save(&draft("Hetzner", "Hetzner2024"), NOW).expect("an offline save is queued");
+    let fresh = vault.save_now(&draft("Hetzner", "Hetzner2024"), NOW).expect("an offline save is queued");
     assert!(fresh.starts_with("new:"));
-    vault.save(&edit(&vault, &fresh, "Hetzner Cloud", "Hetzner2025"), NOW).expect("a second edit is queued");
-    vault.trash(&kept, NOW).expect("an offline trash is queued");
+    vault.save_now(&edit(&vault, &fresh, "Hetzner Cloud", "Hetzner2025"), NOW).expect("a second edit is queued");
+    vault.trash_now(&kept, NOW).expect("an offline trash is queued");
     assert_eq!(names(&vault), ["Hetzner Cloud"], "queued changes show at once");
     assert!(matches!(vault.vault().sync, SyncState::Offline { pending: 2 }), "{:?}", vault.vault().sync);
     sync(&mut vault);
@@ -137,9 +165,9 @@ fn a_new_item_trashed_and_purged_offline_never_reaches_the_server() {
     let home = dir("purged");
     let mut vault = Bitwarden::login(&home, &login(&server), NOW).expect("login");
     server.go_offline(true);
-    let fresh = vault.save(&draft("Draft", "x"), NOW).expect("queued");
-    vault.trash(&fresh, NOW).expect("trash");
-    vault.purge(&fresh).expect("purge");
+    let fresh = vault.save_now(&draft("Draft", "x"), NOW).expect("queued");
+    vault.trash_now(&fresh, NOW).expect("trash");
+    vault.purge_now(&fresh).expect("purge");
     assert!(vault.account().queue.is_empty(), "{:?}", vault.account().queue);
     server.go_offline(false);
     sync(&mut vault);
@@ -152,9 +180,9 @@ fn a_clash_survives_locking_and_resolves_either_way() {
     let server = Server::start();
     let home = dir("clash");
     let mut vault = Bitwarden::login(&home, &login(&server), NOW).expect("login");
-    let id = vault.save(&draft("GitLab", "first"), NOW).expect("save");
+    let id = vault.save_now(&draft("GitLab", "first"), NOW).expect("save");
     server.go_offline(true);
-    vault.save(&edit(&vault, &id, "GitLab", "mine"), NOW).expect("queued edit");
+    vault.save_now(&edit(&vault, &id, "GitLab", "mine"), NOW).expect("queued edit");
     server.state.lock().expect("state").touch(&id);
     server.go_offline(false);
     sync(&mut vault);
@@ -182,12 +210,12 @@ fn an_item_edited_again_while_its_offline_edit_waits_in_the_queue_lands_the_newe
     let server = Server::start();
     let home = dir("requeue");
     let mut vault = Bitwarden::login(&home, &login(&server), NOW).expect("login");
-    let id = vault.save(&draft("GitLab", "first"), NOW).expect("save");
+    let id = vault.save_now(&draft("GitLab", "first"), NOW).expect("save");
     server.go_offline(true);
-    vault.save(&edit(&vault, &id, "GitLab", "offline"), NOW).expect("queued edit");
+    vault.save_now(&edit(&vault, &id, "GitLab", "offline"), NOW).expect("queued edit");
     server.go_offline(false);
-    vault.save(&edit(&vault, &id, "GitLab", "newest"), NOW).expect("second edit");
-    vault.trash(&id, NOW).expect("trash");
+    vault.save_now(&edit(&vault, &id, "GitLab", "newest"), NOW).expect("second edit");
+    vault.trash_now(&id, NOW).expect("trash");
     sync(&mut vault);
     assert!(vault.conflicts().is_empty(), "{:?}", vault.account().clashes);
     assert!(vault.account().queue.is_empty(), "{:?}", vault.account().queue);
@@ -204,13 +232,13 @@ fn an_online_edit_of_an_item_still_in_the_queue_joins_the_queue_instead_of_overt
     let server = Server::start();
     let home = dir("overtake");
     let mut vault = Bitwarden::login(&home, &login(&server), NOW).expect("login");
-    let id = vault.save(&draft("GitLab", "first"), NOW).expect("save");
+    let id = vault.save_now(&draft("GitLab", "first"), NOW).expect("save");
     let job = vault.prepare_sync(true, NOW).expect("job");
-    vault.save(&edit(&vault, &id, "GitLab", "during"), NOW).expect("queued while syncing");
+    vault.save_now(&edit(&vault, &id, "GitLab", "during"), NOW).expect("queued while syncing");
     vault.apply_sync(job.run(NOW), NOW);
     assert_eq!(vault.account().queue.len(), 1);
     let requests = server.state.lock().expect("state").requests.len();
-    vault.save(&edit(&vault, &id, "GitLab", "newest"), NOW).expect("edit");
+    vault.save_now(&edit(&vault, &id, "GitLab", "newest"), NOW).expect("edit");
     assert_eq!(server.state.lock().expect("state").requests.len(), requests, "nothing was pushed past the queue");
     sync(&mut vault);
     assert!(vault.conflicts().is_empty(), "{:?}", vault.account().clashes);
@@ -223,12 +251,12 @@ fn an_edit_made_while_a_sync_pushes_an_earlier_edit_of_the_same_item_is_not_a_cl
     let server = Server::start();
     let home = dir("rebase");
     let mut vault = Bitwarden::login(&home, &login(&server), NOW).expect("login");
-    let id = vault.save(&draft("GitLab", "first"), NOW).expect("save");
+    let id = vault.save_now(&draft("GitLab", "first"), NOW).expect("save");
     server.go_offline(true);
-    vault.save(&edit(&vault, &id, "GitLab", "offline"), NOW).expect("queued edit");
+    vault.save_now(&edit(&vault, &id, "GitLab", "offline"), NOW).expect("queued edit");
     server.go_offline(false);
     let job = vault.prepare_sync(true, NOW).expect("job");
-    vault.save(&edit(&vault, &id, "GitLab", "during"), NOW).expect("queued while syncing");
+    vault.save_now(&edit(&vault, &id, "GitLab", "during"), NOW).expect("queued while syncing");
     vault.apply_sync(job.run(NOW), NOW);
     sync(&mut vault);
     assert!(vault.conflicts().is_empty(), "{:?}", vault.account().clashes);
@@ -242,9 +270,9 @@ fn a_queued_edit_the_server_refuses_becomes_a_conflict_instead_of_vanishing() {
     let server = Server::start();
     let home = dir("refused-edit");
     let mut vault = Bitwarden::login(&home, &login(&server), NOW).expect("login");
-    let id = vault.save(&draft("GitLab", "first"), NOW).expect("save");
+    let id = vault.save_now(&draft("GitLab", "first"), NOW).expect("save");
     server.go_offline(true);
-    vault.save(&edit(&vault, &id, "GitLab", "mine"), NOW).expect("queued edit");
+    vault.save_now(&edit(&vault, &id, "GitLab", "mine"), NOW).expect("queued edit");
     server.state.lock().expect("state").refuse_writes = true;
     server.go_offline(false);
     sync(&mut vault);
@@ -267,7 +295,7 @@ fn a_new_item_the_server_refuses_is_kept_as_a_conflict_with_no_server_copy() {
     let home = dir("refused-new");
     let mut vault = Bitwarden::login(&home, &login(&server), NOW).expect("login");
     server.go_offline(true);
-    let fresh = vault.save(&draft("Hetzner", "Hetzner2024"), NOW).expect("queued");
+    let fresh = vault.save_now(&draft("Hetzner", "Hetzner2024"), NOW).expect("queued");
     server.state.lock().expect("state").refuse_writes = true;
     server.go_offline(false);
     sync(&mut vault);
@@ -295,7 +323,7 @@ fn a_refused_draft_dropped_in_favour_of_the_server_leaves_nothing_behind() {
     let home = dir("refused-drop");
     let mut vault = Bitwarden::login(&home, &login(&server), NOW).expect("login");
     server.go_offline(true);
-    let fresh = vault.save(&draft("Hetzner", "Hetzner2024"), NOW).expect("queued");
+    let fresh = vault.save_now(&draft("Hetzner", "Hetzner2024"), NOW).expect("queued");
     server.state.lock().expect("state").refuse_writes = true;
     server.go_offline(false);
     sync(&mut vault);
@@ -379,7 +407,7 @@ fn changes_made_while_a_sync_runs_wait_for_the_next_one() {
     let job = vault.prepare_sync(true, NOW).expect("job");
     assert!(vault.prepare_sync(true, NOW).is_none(), "one sync at a time");
     assert_eq!(vault.vault().sync, SyncState::Syncing);
-    let fresh = vault.save(&draft("Steam", "s"), NOW).expect("queued while syncing");
+    let fresh = vault.save_now(&draft("Steam", "s"), NOW).expect("queued while syncing");
     assert!(fresh.starts_with("new:"));
     let done = job.run(NOW);
     vault.apply_sync(done, NOW);
@@ -388,5 +416,66 @@ fn changes_made_while_a_sync_runs_wait_for_the_next_one() {
     sync(&mut vault);
     assert!(vault.account().queue.is_empty());
     assert_eq!(server.state.lock().expect("state").ciphers.len(), 1);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn a_folder_named_offline_is_made_once_and_holds_its_items() {
+    let server = Server::start();
+    let home = dir("folder");
+    let mut vault = Bitwarden::login(&home, &login(&server), NOW).expect("login");
+    server.go_offline(true);
+    for name in ["Bank", "Tax"] {
+        let draft = Draft { folder: "Money".into(), ..draft(name, "x") };
+        vault.save_now(&draft, NOW).expect("queued");
+    }
+    assert!(vault.records().expect("records").iter().all(|record| record.folder == "Money"), "shown at once");
+    server.go_offline(false);
+    sync(&mut vault);
+    assert!(vault.account().queue.is_empty(), "{:?}", vault.account().queue);
+    assert!(vault.records().expect("records").iter().all(|record| record.folder == "Money"));
+    assert_eq!(server.state.lock().expect("state").folders.len(), 1);
+    let online = Draft { folder: "Travel".into(), ..draft("Rail", "x") };
+    let id = vault.save_now(&online, NOW).expect("save");
+    let saved = vault.records().expect("records").iter().find(|record| record.id == id).cloned().expect("item");
+    assert_eq!(saved.folder, "Travel");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn an_edit_made_while_a_save_is_on_its_way_wins_without_a_clash() {
+    let server = Server::start();
+    let home = dir("on-its-way");
+    let mut vault = Bitwarden::login(&home, &login(&server), NOW).expect("login");
+    let id = vault.save_now(&draft("GitLab", "first"), NOW).expect("save");
+    for offline in [false, true] {
+        let request = Request::Save { draft: Box::new(edit(&vault, &id, "GitLab", "second")) };
+        let job = vault.start_change(&request, NOW).expect("job");
+        assert!(vault.prepare_sync(true, NOW).is_none(), "no sync overtakes it");
+        vault.save_now(&edit(&vault, &id, "GitLab", "third"), NOW).expect("queued");
+        server.go_offline(offline);
+        vault.end_change(job.run(), NOW).expect("done or queued");
+        server.go_offline(false);
+        assert_eq!(server_password(&vault, &id), "third");
+        sync(&mut vault);
+        assert!(vault.conflicts().is_empty(), "{:?}", vault.account().clashes);
+        assert!(vault.account().queue.is_empty());
+        assert_eq!(server_password(&vault, &id), "third");
+    }
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn an_import_waits_in_the_queue_and_arrives_whole() {
+    let server = Server::start();
+    let home = dir("import");
+    let mut vault = Bitwarden::login(&home, &login(&server), NOW).expect("login");
+    let requests = server.state.lock().expect("state").requests.len();
+    let drafts: Vec<Draft> = ["a", "b", "c"].map(|name| draft(name, "x")).into();
+    assert_eq!(vault.save_all(&drafts, NOW), Ok(3));
+    assert_eq!(server.state.lock().expect("state").requests.len(), requests, "nothing is sent under the lock");
+    sync(&mut vault);
+    assert_eq!(names(&vault), ["a", "b", "c"]);
+    assert_eq!(server.state.lock().expect("state").ciphers.len(), 3);
     let _ = std::fs::remove_dir_all(home);
 }

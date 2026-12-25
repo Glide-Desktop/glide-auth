@@ -75,6 +75,19 @@ impl Service {
                     Err(fault) => failed(fault),
                 }
             }
+            request @ (Request::Save { .. }
+            | Request::Trash { .. }
+            | Request::Restore { .. }
+            | Request::Purge { .. }) => {
+                let begun = self.daemon().begin_change(&request);
+                match begun {
+                    Some((vault, job)) => {
+                        let done = job.run();
+                        self.daemon().finish_change(&vault, matches!(request, Request::Save { .. }), done)
+                    }
+                    None => self.daemon().handle(request),
+                }
+            }
             Request::SendLoginEmail { login } => {
                 let dir = self.daemon().accounts_dir();
                 match dir {
@@ -86,14 +99,7 @@ impl Service {
             }
             Request::Import { vault, contents, password, binary } => {
                 match crate::transfer::parse_file(contents.expose(), binary, password.as_ref().map(Hidden::expose)) {
-                    Ok(drafts) => {
-                        let total = drafts.len() as u32;
-                        let mut count = 0;
-                        for draft in drafts {
-                            count += u32::from(self.daemon().import_one(&vault, draft));
-                        }
-                        Response::Imported { count, skipped: total - count }
-                    }
+                    Ok(drafts) => self.daemon().import(&vault, drafts),
                     Err(error) => import_failed(&error),
                 }
             }

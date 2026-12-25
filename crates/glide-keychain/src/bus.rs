@@ -24,6 +24,8 @@ impl Keychain {
         Self { service, events, allowed }
     }
 
+    /// Keeps other programs out by their executable path. This is no boundary against malware running as the same
+    /// user: it can start the real client with `LD_PRELOAD` and pass this check.
     async fn authorize(&self, header: &Header<'_>, connection: &zbus::Connection) -> fdo::Result<()> {
         let sender = header.sender().ok_or_else(|| fdo::Error::AccessDenied("no sender".into()))?.to_owned();
         let pid = fdo::DBusProxy::new(connection).await?.get_connection_unix_process_id(sender.into()).await?;
@@ -68,17 +70,17 @@ impl Keychain {
     }
 }
 
-pub fn serve(keychain: Keychain) -> zbus::Result<zbus::blocking::Connection> {
-    serve_on(zbus::blocking::connection::Builder::session()?, keychain)
+pub fn serve(keychain: Keychain) -> zbus::Result<glide_bus::Connection> {
+    serve_on(glide_bus::connection::Builder::session()?, keychain)
 }
 
 pub fn serve_on(
-    builder: zbus::blocking::connection::Builder<'_>, keychain: Keychain,
-) -> zbus::Result<zbus::blocking::Connection> {
+    builder: glide_bus::connection::Builder<'_>, keychain: Keychain,
+) -> zbus::Result<glide_bus::Connection> {
     builder.name(BUS_NAME)?.serve_at(PATH, keychain)?.build()
 }
 
-pub fn announce(connection: &zbus::blocking::Connection) {
+pub fn announce(connection: &glide_bus::Connection) {
     let _ = connection.emit_signal(None::<()>, PATH, INTERFACE, glide_ipc::keychain::CHANGED, &());
 }
 

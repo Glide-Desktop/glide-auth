@@ -24,11 +24,11 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use self::api::{ApiError, Client, Endpoints, Tokens, text};
+use self::api::{ApiError, Endpoints, Tokens, text};
 use self::cipher::Keys;
 use self::crypto::{CryptoError, Kdf, SymmetricKey};
 use self::session::Session;
-pub use self::sync::{Pending, StoredClash, SyncDone, SyncJob};
+pub use self::sync::{ChangeDone, ChangeJob, Pending, StoredClash, SyncDone, SyncJob};
 use crate::provider::{Fault, Record};
 
 pub use login::LoginError;
@@ -170,21 +170,6 @@ impl Bitwarden {
 
     fn opened_mut(&mut self) -> Result<&mut Open, Fault> {
         self.open.as_mut().ok_or(Fault::Locked)
-    }
-
-    fn with_session<T>(&mut self, work: impl FnOnce(&mut Session) -> Result<T, ApiError>) -> Result<T, ApiError> {
-        let open = self.open.as_mut().ok_or(ApiError::Unauthorized)?;
-        let result = work(&mut open.session);
-        let refresh = open.session.sealed_refresh();
-        if refresh != self.account.refresh {
-            self.account.refresh = refresh;
-            let _ = self.save_account();
-        }
-        result
-    }
-
-    fn call<T>(&mut self, now: u64, action: impl Fn(&Client, &str) -> Result<T, ApiError>) -> Result<T, ApiError> {
-        self.with_session(|session| session.call(now, action))
     }
 
     fn note(&mut self, error: &ApiError) {

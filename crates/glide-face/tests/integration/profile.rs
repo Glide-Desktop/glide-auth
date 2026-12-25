@@ -66,10 +66,13 @@ fn the_enrollment_camera_is_remembered_next_to_the_profile_and_only_a_video_devi
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new_test(dir.path()).unwrap();
     assert_eq!(store.camera(), None);
+    store.save(&mut test_profile()).unwrap();
     store.save_camera("/dev/video2").unwrap();
     assert_eq!(store.camera().as_deref(), Some("/dev/video2"));
     store.save_camera("/etc/shadow").unwrap();
     assert_eq!(store.camera(), None, "anything but /dev/videoN is ignored");
+    store.delete().unwrap();
+    assert!(!store.camera_path().exists(), "nothing of the enrollment stays behind");
 }
 
 #[test]

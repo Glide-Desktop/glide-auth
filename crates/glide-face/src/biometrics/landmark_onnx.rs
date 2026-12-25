@@ -96,8 +96,8 @@ impl Landmark68Aligner {
         }
 
         let out = {
-            let session = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            run_session(&session, "data", [1, 3, INPUT, INPUT], input, &["fc1"], "Landmark68")?
+            let mut session = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            run_session(&mut session, "data", [1, 3, INPUT, INPUT], input, &["fc1"], "Landmark68")?
         };
         let raw = &out[0];
         if raw.len() < OUT_COUNT * 2 {

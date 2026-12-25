@@ -1,6 +1,7 @@
-use glide_ipc::keychain::{Hidden, Request, Response};
+use glide_ipc::keychain::{Draft, Hidden, Response};
 
 use super::Daemon;
+use super::requests::failed;
 use crate::provider::Record;
 
 impl Daemon {
@@ -14,10 +15,17 @@ impl Daemon {
             .collect()
     }
 
-    pub fn import_one(&mut self, vault: &str, mut draft: glide_ipc::keychain::Draft) -> bool {
-        draft.vault = vault.to_string();
-        draft.item = None;
-        matches!(self.handle(Request::Save { draft: Box::new(draft) }), Response::Saved { .. })
+    pub fn import(&mut self, vault: &str, mut drafts: Vec<Draft>) -> Response {
+        for draft in &mut drafts {
+            draft.vault = vault.to_string();
+            draft.item = None;
+        }
+        let now = self.now();
+        let target = if vault.is_empty() { self.default.clone() } else { vault.to_string() };
+        match self.provider_mut(&target).and_then(|provider| provider.save_all(&drafts, now)) {
+            Ok(count) => Response::Imported { count: count as u32, skipped: (drafts.len() - count) as u32 },
+            Err(fault) => failed(fault),
+        }
     }
 }
 
@@ -37,7 +45,8 @@ pub fn export_response(records: &[Record], password: &Hidden) -> Response {
     }
     let borrowed: Vec<&Record> = records.iter().collect();
     match crate::transfer::export(&borrowed, password.expose()) {
-        Ok(data) => Response::Exported { data, count: records.len() as u32 },
+        // The file keeps what it can of every item; the count tells how many are in it whole.
+        Ok(data) => Response::Exported { data, count: records.iter().filter(|record| !record.partial).count() as u32 },
         Err(error) => Response::Error { message: error.to_string() },
     }
 }

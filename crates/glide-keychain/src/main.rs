@@ -50,7 +50,7 @@ fn main() {
         }
     };
     let events_writer = Arc::clone(&writer);
-    let connection: Arc<OnceLock<zbus::blocking::Connection>> = Arc::new(OnceLock::new());
+    let connection: Arc<OnceLock<glide_bus::Connection>> = Arc::new(OnceLock::new());
     let announcer = Arc::clone(&connection);
     let events: bus::Events = Arc::new(move |body| {
         if body == Response::Changed

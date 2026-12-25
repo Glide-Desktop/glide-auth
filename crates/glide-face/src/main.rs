@@ -9,6 +9,7 @@ use glide_face::biometrics::{Pipeline, RgbaImage, go_time};
 use glide_face::camera::{self, Camera, CameraError, v4l2};
 use glide_face::cli::{self, Options, Parsed};
 use glide_face::pam;
+use glide_face::presence;
 use glide_face::profile::{STALE_PROFILE_HINT, Store, resolve_username};
 use glide_face::protocol::{self, PREVIEW_SIDE, emit};
 use glide_face::session::{EnrollmentState, VerificationSession, build_report, to_pretty_json};
@@ -87,7 +88,7 @@ fn main() -> ExitCode {
         fatal!("[ERROR] Enrollment requires root privileges. Run: pkexec facekey -enroll");
     }
     let source = Source::parse(&opts.source);
-    if opts.verify && source == Some(Source::Sudo) && remote_session() {
+    if opts.verify && matches!(source, Some(Source::Sudo | Source::Polkit)) && !presence::local(store.uid) {
         return finish_verify(&store, &opts, source, false, Reason::Remote);
     }
     if !opts.image.is_empty() || opts.verify || opts.enroll {
@@ -123,11 +124,6 @@ fn install_exit_on_signal() {
         libc::signal(libc::SIGINT, handler);
         libc::signal(libc::SIGTERM, handler);
     }
-}
-
-fn remote_session() -> bool {
-    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"].iter().any(|name| std::env::var_os(name).is_some())
-        || std::env::var("PAM_RHOST").is_ok_and(|host| !host.is_empty() && host != "localhost")
 }
 
 fn pam_mode(opts: &Options) -> ExitCode {

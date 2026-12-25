@@ -149,13 +149,18 @@ impl Store {
     }
 
     #[must_use]
+    pub fn camera_path(&self) -> PathBuf {
+        self.dir.join("camera")
+    }
+
+    #[must_use]
     pub fn camera(&self) -> Option<String> {
-        let camera = fs::read_to_string(self.dir.join("camera")).ok()?.trim().to_string();
+        let camera = fs::read_to_string(self.camera_path()).ok()?.trim().to_string();
         camera.strip_prefix("/dev/video")?.parse::<u32>().ok().map(|_| camera)
     }
 
-    pub fn save_camera(&self, device: &str) -> std::io::Result<()> {
-        glide_config::write_atomic(&self.dir.join("camera"), device.as_bytes(), FILE_MODE)
+    pub fn save_camera(&self, device: &str) -> Result<(), ProfileError> {
+        self.write_file_atomic(&self.camera_path(), device.as_bytes())
     }
 
     #[must_use]
@@ -234,7 +239,7 @@ impl Store {
             Err(e) => return Err(e),
             Ok(()) => {}
         }
-        for path in [self.profile_path(), self.key_path(), self.attempts_path()] {
+        for path in [self.profile_path(), self.key_path(), self.attempts_path(), self.camera_path()] {
             if let Err(e) = fs::remove_file(&path)
                 && e.kind() != ErrorKind::NotFound
             {

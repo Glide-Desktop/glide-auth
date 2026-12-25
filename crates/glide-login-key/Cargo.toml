@@ -8,7 +8,7 @@ repository.workspace = true
 
 [dependencies]
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
-sha2 = "0.10"
+sha2 = "0.11"
 zeroize = "1"
 
 [lints]

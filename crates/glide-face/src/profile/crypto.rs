@@ -1,7 +1,8 @@
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use hmac::{Hmac, Mac};
-use rand::RngCore;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use sha2::Sha256;
 
 use super::ProfileError;
@@ -15,7 +16,7 @@ const STRETCH_ROUNDS: usize = 50_000;
 type HmacSha256 = Hmac<Sha256>;
 
 fn hmac(key: &[u8]) -> HmacSha256 {
-    <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC accepts any key length")
+    <HmacSha256 as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length")
 }
 
 #[must_use]
@@ -37,10 +38,14 @@ pub fn machine_id() -> Vec<u8> {
     b"glide-face-biometric-host".to_vec()
 }
 
+pub(crate) fn fill_random(bytes: &mut [u8]) {
+    SysRng.try_fill_bytes(bytes).expect("the system random source works");
+}
+
 #[must_use]
 pub fn generate_master_key() -> Vec<u8> {
     let mut key = vec![0u8; MASTER_KEY_SIZE];
-    rand::rngs::OsRng.fill_bytes(&mut key);
+    fill_random(&mut key);
     key
 }
 
@@ -82,7 +87,7 @@ pub fn encrypt_with(
     let cipher = Aes256Gcm::new_from_slice(&derive_key(secret, salt))
         .map_err(|e| ProfileError::Crypto(format!("cipher init failed: {e}")))?;
     let ct = cipher
-        .encrypt(Nonce::from_slice(nonce), Payload { msg: plaintext, aad })
+        .encrypt(&Nonce::from(*nonce), Payload { msg: plaintext, aad })
         .map_err(|_| ProfileError::Crypto("encryption failed".into()))?;
     let mut out = Vec::with_capacity(SALT_SIZE + NONCE_SIZE + ct.len());
     out.extend_from_slice(salt);
@@ -94,8 +99,8 @@ pub fn encrypt_with(
 pub fn encrypt(secret: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, ProfileError> {
     let mut salt = [0u8; SALT_SIZE];
     let mut nonce = [0u8; NONCE_SIZE];
-    rand::rngs::OsRng.fill_bytes(&mut salt);
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    fill_random(&mut salt);
+    fill_random(&mut nonce);
     encrypt_with(secret, plaintext, aad, &salt, &nonce)
 }
 
@@ -104,11 +109,11 @@ pub fn decrypt(secret: &[u8], data: &[u8], aad: &[u8]) -> Result<Vec<u8>, Profil
         return Err(ProfileError::Corrupt("invalid or corrupted encrypted data".into()));
     }
     let (salt, rest) = data.split_at(SALT_SIZE);
-    let (nonce, ct) = rest.split_at(NONCE_SIZE);
+    let (nonce, ct) = rest.split_first_chunk::<NONCE_SIZE>().expect("the length was checked");
     let cipher = Aes256Gcm::new_from_slice(&derive_key(secret, salt))
         .map_err(|e| ProfileError::Crypto(format!("cipher init failed: {e}")))?;
     cipher
-        .decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad })
+        .decrypt(&Nonce::from(*nonce), Payload { msg: ct, aad })
         .map_err(|_| ProfileError::Crypto("decryption failed (integrity or AAD check failed)".into()))
 }
 

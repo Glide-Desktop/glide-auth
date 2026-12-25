@@ -97,8 +97,8 @@ impl MiniFasNetAntiSpoofer {
         }
 
         let out = {
-            let session = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            run_session(&session, "input", [1, 3, SIDE, SIDE], input, &["output"], "MiniFASNet")?
+            let mut session = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            run_session(&mut session, "input", [1, 3, SIDE, SIDE], input, &["output"], "MiniFASNet")?
         };
         let o = &out[0];
         if o.len() < 3 {

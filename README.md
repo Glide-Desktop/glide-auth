@@ -12,6 +12,16 @@ The authentication parts of the [Glide desktop](https://github.com/Glide-Desktop
 The FaceKey models and ONNX Runtime are not in this repository; see
 `crates/glide-face`.
 
+## Limits worth knowing
+
+- `org.glide.Keychain` answers only the Glide client, which it recognises by its
+  executable path. That keeps other programs out, but it is not a boundary
+  against malware running as the same user: such a program can start the real
+  client with `LD_PRELOAD`.
+- FaceKey answers sudo and polkit only when logind reports an active session at
+  the seat and no remote login of that user. While you sit in front of the
+  camera, a local program can still ask for sudo and get your face.
+
 ## Build
 
 ```sh
@@ -25,6 +35,7 @@ by git):
 
 ```toml
 [patch."https://github.com/Glide-Desktop/glide-libs"]
+glide-bus = { path = "../glide-libs/crates/glide-bus" }
 glide-config = { path = "../glide-libs/crates/glide-config" }
 glide-ipc = { path = "../glide-libs/crates/glide-ipc" }
 ```

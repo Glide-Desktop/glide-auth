@@ -100,14 +100,7 @@ impl Daemon {
             Request::CheckLeaks => self.check_leaks(),
             Request::Import { vault, contents, password, binary } => {
                 match crate::transfer::parse_file(contents.expose(), binary, password.as_ref().map(Hidden::expose)) {
-                    Ok(drafts) => {
-                        let total = drafts.len() as u32;
-                        let mut count = 0;
-                        for draft in drafts {
-                            count += u32::from(self.import_one(&vault, draft));
-                        }
-                        Response::Imported { count, skipped: total - count }
-                    }
+                    Ok(drafts) => self.import(&vault, drafts),
                     Err(error) => import_failed(&error),
                 }
             }

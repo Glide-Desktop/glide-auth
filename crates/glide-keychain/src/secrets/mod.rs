@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use zbus::fdo;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath};
+use zbus::{ObjectPath, OwnedObjectPath};
 
 use self::index::Index;
 use self::session::SessionKey;
@@ -118,46 +118,55 @@ impl Secrets {
         self.service.daemon().app_secrets_unlocked()
     }
 
-    fn items(&self) -> Option<Vec<Item>> {
-        let items = self.service.daemon().app_secrets().ok()?;
-        self.refresh_index(&items);
-        Some(items)
+    /// Looks at the unlocked items without copying their secrets; `None` while the keyring is locked.
+    fn with_items<T>(&self, read: impl FnOnce(&[Item]) -> T) -> Option<T> {
+        self.service.daemon().app_secrets().ok().map(read)
     }
 
-    fn refresh_index(&self, items: &[Item]) {
-        let mut index = lock(&self.index);
-        let ids: Vec<u64> = items.iter().map(|item| item.id).collect();
-        let fresh = Index::build(items, index.salt());
-        if index.ids() != ids || *index != fresh {
-            fresh.save(&self.index_path);
-            *index = fresh;
-        }
+    fn refresh_index(&self) {
+        self.with_items(|items| {
+            let mut index = lock(&self.index);
+            let fresh = Index::build(items, index.salt());
+            if *index != fresh {
+                fresh.save(&self.index_path);
+                *index = fresh;
+            }
+        });
     }
 
+    /// The ids of every item. Items that other code added or removed while unlocked reach the index here.
     fn known_ids(&self) -> Vec<u64> {
-        match self.items() {
-            Some(items) => items.iter().map(|item| item.id).collect(),
-            None => lock(&self.index).ids(),
+        let kept = lock(&self.index).ids();
+        match self.with_items(|items| items.iter().map(|item| item.id).collect::<Vec<u64>>()) {
+            Some(ids) => {
+                let known: BTreeSet<u64> = ids.iter().copied().collect();
+                if !known.iter().eq(kept.iter()) {
+                    self.refresh_index();
+                }
+                ids
+            }
+            None => kept,
         }
     }
 
     fn search(&self, wanted: &BTreeMap<String, String>) -> (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) {
-        match self.items() {
-            Some(items) => {
-                let found = items
-                    .iter()
-                    .filter(|item| wanted.iter().all(|(key, value)| item.attributes.get(key) == Some(value)))
-                    .map(|item| item_path(item.id))
-                    .collect();
-                (found, Vec::new())
-            }
+        let found = self.with_items(|items| {
+            items
+                .iter()
+                .filter(|item| wanted.iter().all(|(key, value)| item.attributes.get(key) == Some(value)))
+                .map(|item| item_path(item.id))
+                .collect()
+        });
+        match found {
+            Some(found) => (found, Vec::new()),
             None => (Vec::new(), lock(&self.index).matches(wanted).into_iter().map(item_path).collect()),
         }
     }
 
     fn item(&self, id: u64) -> Result<Item, Error> {
-        let items = self.items().ok_or_else(|| Error::IsLocked("the keychain is locked".into()))?;
-        items.into_iter().find(|item| item.id == id).ok_or_else(|| Error::NoSuchObject(format!("no item {id}")))
+        self.with_items(|items| items.iter().find(|item| item.id == id).cloned())
+            .ok_or_else(|| Error::IsLocked("the keychain is locked".into()))?
+            .ok_or_else(|| Error::NoSuchObject(format!("no item {id}")))
     }
 
     fn secret_of(item: &Item, session: &ObjectPath<'_>, key: Option<&SessionKey>) -> Result<SecretValue, Error> {
@@ -188,7 +197,7 @@ impl Secrets {
             crate::provider::Fault::Locked => Error::IsLocked("the keychain is locked".into()),
             other => Error::ZBus(zbus::Error::Failure(other.to_string())),
         })?;
-        let _ = self.items();
+        self.refresh_index();
         Ok(())
     }
 
@@ -241,21 +250,21 @@ impl Secrets {
     }
 }
 
-pub fn serve(connection: &zbus::blocking::Connection, secrets: &Arc<Secrets>) -> zbus::Result<()> {
+pub fn serve(connection: &glide_bus::Connection, secrets: &Arc<Secrets>) -> zbus::Result<()> {
     let server = connection.object_server();
     server.at(ROOT, ServiceObject { secrets: Arc::clone(secrets) })?;
     server.at(COLLECTION, CollectionObject { secrets: Arc::clone(secrets) })?;
     server.at(DEFAULT_ALIAS, CollectionObject { secrets: Arc::clone(secrets) })?;
-    zbus::block_on(secrets.sync_objects(connection.inner().object_server()));
+    glide_bus::block_on(secrets.sync_objects(connection.inner().object_server()));
     if let Err(err) = watch_clients(connection, secrets) {
         eprintln!("glide-keychain: the Secret Service cannot tell when a client leaves ({err})");
     }
     Ok(())
 }
 
-pub fn claim(connection: &zbus::blocking::Connection, enabled: bool) {
+pub fn claim(connection: &glide_bus::Connection, enabled: bool) {
     if enabled {
-        let flags = zbus::fdo::RequestNameFlags::DoNotQueue.into();
+        let flags = zbus::fdo::RequestNameFlags::DO_NOT_QUEUE;
         match connection.request_name_with_flags(BUS_NAME, flags) {
             Ok(zbus::fdo::RequestNameReply::PrimaryOwner | zbus::fdo::RequestNameReply::AlreadyOwner) => {}
             Ok(_) => eprintln!("glide-keychain: another program already serves {BUS_NAME}; leaving it be"),
