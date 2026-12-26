@@ -33,10 +33,12 @@ fn show(args: &[&str]) -> Option<String> {
 }
 
 fn session_of(cgroup: &str) -> Option<&str> {
-    cgroup
-        .lines()
-        .flat_map(|line| line.split('/'))
-        .find_map(|part| part.strip_prefix("session-")?.strip_suffix(".scope"))
+    cgroup.lines().find_map(|line| {
+        let path = line.splitn(3, ':').nth(2)?;
+        let (user, scope) = path.strip_prefix("/user.slice/user-")?.split_once(".slice/session-")?;
+        let session = scope.strip_suffix(".scope")?;
+        (!user.contains('/') && !session.contains('/')).then_some(session)
+    })
 }
 
 fn has(session: &str, line: &str) -> bool {
@@ -69,6 +71,21 @@ mod tests {
         assert_eq!(session_of("0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope\n"), None);
         assert_eq!(session_of("0::/system.slice/system-polkit.slice/polkit-agent-helper@1.service\n"), None);
         assert_eq!(session_of(""), None);
+        let hybrid = "4:memory:/user.slice\n1:name=systemd:/user.slice/user-1000.slice/session-c2.scope\n0::/\n";
+        assert_eq!(session_of(hybrid), Some("c2"));
+    }
+
+    #[test]
+    fn a_scope_the_user_named_like_a_session_is_not_one() {
+        for forged in [
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/session-3.scope\n",
+            "0::/user.slice/user-1000.slice/user@1000.service/session-3.scope\n",
+            "0::/user.slice/user-1000.slice/session-7.scope/session-3.scope\n",
+            "0::/system.slice/session-3.scope\n",
+            "0::/session-3.scope\n",
+        ] {
+            assert_eq!(session_of(forged), None, "{forged}");
+        }
     }
 
     #[test]

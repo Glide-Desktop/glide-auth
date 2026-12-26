@@ -7,7 +7,7 @@ use zbus::message::Header;
 
 use crate::daemon::mutates;
 pub use crate::service::Events;
-use crate::service::Service;
+use crate::service::{Service, unblock};
 
 pub use glide_ipc::keychain::{BUS_INTERFACE as INTERFACE, BUS_NAME, BUS_PATH as PATH};
 pub const CLIENT: &str = "glide-passwords";
@@ -51,7 +51,7 @@ impl Keychain {
             .map_err(|err| fdo::Error::InvalidArgs(format!("unreadable request: {err}")))?;
         let changes = mutates(&request);
         let (service, events) = (Arc::clone(&self.service), Arc::clone(&self.events));
-        let response = blocking::unblock(move || {
+        let response = unblock(move || {
             let response = match request {
                 Request::RequestUnlock { vault } => {
                     events(Response::UnlockRequested { vault, requester: None });

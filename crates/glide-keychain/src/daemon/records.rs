@@ -48,7 +48,7 @@ impl Daemon {
     pub(super) fn items(&self) -> Vec<Summary> {
         let reuse = self.reuse();
         let mut list: Vec<Summary> =
-            self.open_records().map(|(provider, record)| Self::summary(&provider.vault().id, record, &reuse)).collect();
+            self.open_records().map(|(provider, record)| Self::summary(provider.id(), record, &reuse)).collect();
         list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.item.cmp(&b.item)));
         list
     }
@@ -87,10 +87,10 @@ impl Daemon {
 
     fn candidate(provider: &dyn Provider, record: &Record) -> Candidate {
         Candidate {
-            item: ItemRef::new(provider.vault().id, &record.id),
+            item: ItemRef::new(provider.id(), &record.id),
             label: record.name.clone(),
             username: record.username.clone(),
-            vault_name: provider.vault().name,
+            vault_name: provider.name().to_string(),
             has_totp: !record.totp.expose().is_empty(),
         }
     }
@@ -113,7 +113,7 @@ impl Daemon {
 
     pub(super) fn search(&self, query: &str, limit: u32) -> Vec<Candidate> {
         let query = query.trim().to_lowercase();
-        let mut found: Vec<(u8, u64, Candidate)> = self
+        let mut found: Vec<(u8, &dyn Provider, &Record)> = self
             .open_records()
             .filter(|(_, record)| record.deleted.is_none() && record.kind == ItemKind::Login)
             .filter_map(|(provider, record)| {
@@ -130,11 +130,11 @@ impl Daemon {
                 } else {
                     return None;
                 };
-                Some((rank, record.modified, Self::candidate(provider, record)))
+                Some((rank, provider, record))
             })
             .collect();
-        found.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.label.cmp(&b.2.label)));
-        found.into_iter().take(limit as usize).map(|(_, _, candidate)| candidate).collect()
+        found.sort_by(|a, b| a.0.cmp(&b.0).then(b.2.modified.cmp(&a.2.modified)).then(a.2.name.cmp(&b.2.name)));
+        found.into_iter().take(limit as usize).map(|(_, provider, record)| Self::candidate(provider, record)).collect()
     }
 
     /// Starts a change whose server call `Service` runs without holding the daemon lock.

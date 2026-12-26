@@ -77,6 +77,7 @@ impl Bitwarden {
             api_secret: login.api_key.as_ref().and_then(|key| seal(key.client_secret.expose())),
             cache: None,
             synced_at: None,
+            revision: None,
             queue: Vec::new(),
             clashes: Vec::new(),
         };

@@ -11,7 +11,7 @@ use crate::provider::{Fault, Provider, Record};
 
 impl Provider for Bitwarden {
     fn vault(&self) -> Vault {
-        let sync = if self.syncing {
+        let sync = if self.syncing && !self.quiet {
             SyncState::Syncing
         } else if let Some(message) = &self.failure {
             SyncState::Failed { message: message.clone() }
@@ -34,6 +34,14 @@ impl Provider for Bitwarden {
             count: self.open.as_ref().map_or(0, |open| open.records.iter().filter(|r| r.deleted.is_none()).count())
                 as u32,
         }
+    }
+
+    fn id(&self) -> &str {
+        &self.account.id
+    }
+
+    fn name(&self) -> &str {
+        &self.account.name
     }
 
     fn exists(&self) -> bool {
@@ -174,8 +182,8 @@ impl Provider for Bitwarden {
         self.prepare_sync(force, now)
     }
 
-    fn finish_sync(&mut self, done: SyncDone, now: u64) {
-        self.apply_sync(done, now);
+    fn finish_sync(&mut self, done: SyncDone, now: u64) -> bool {
+        self.apply_sync(done, now)
     }
 
     fn begin_change(&mut self, request: &Request, now: u64) -> Option<ChangeJob> {

@@ -479,3 +479,91 @@ fn an_import_waits_in_the_queue_and_arrives_whole() {
     assert_eq!(server.state.lock().expect("state").ciphers.len(), 3);
     let _ = std::fs::remove_dir_all(home);
 }
+
+#[test]
+fn a_periodic_sync_leaves_an_unchanged_vault_alone_and_fetches_a_changed_one() {
+    const LATER: u64 = NOW + 600;
+    let server = Server::start();
+    let home = dir("revision");
+    let mut vault = Bitwarden::login(&home, &login(&server), NOW).expect("login");
+    let id = vault.save_now(&draft("GitLab", "first"), NOW).expect("save");
+    sync(&mut vault);
+    assert!(vault.prepare_sync(false, NOW).is_none(), "a fresh copy waits for its time");
+    let file = home.join(format!("{}.json", vault.vault().id));
+    std::fs::remove_file(&file).expect("account file");
+    let asked = |server: &Server, from: usize| server.state.lock().expect("state").requests[from..].to_vec();
+
+    let from = asked(&server, 0).len();
+    let job = vault.prepare_sync(false, LATER).expect("stale");
+    assert_eq!(vault.vault().sync, SyncState::Synced { at: NOW }, "a look at the revision is not shown");
+    assert!(!vault.apply_sync(job.run(LATER), LATER), "nothing to tell the clients");
+    assert_eq!(asked(&server, from), ["GET /api/accounts/revision-date"]);
+    assert!(!file.exists(), "the same vault is not written again");
+    assert_eq!((names(&vault), vault.vault().sync), (vec!["GitLab".to_string()], SyncState::Synced { at: LATER }));
+
+    server.go_offline(true);
+    let job = vault.prepare_sync(false, LATER + 600).expect("stale");
+    assert!(vault.apply_sync(job.run(LATER + 600), LATER + 600), "going offline is news");
+    let job = vault.prepare_sync(false, LATER + 1200).expect("stale");
+    assert!(!vault.apply_sync(job.run(LATER + 1200), LATER + 1200), "staying offline is not");
+    server.go_offline(false);
+
+    server.state.lock().expect("state").touch(&id);
+    let from = asked(&server, 0).len();
+    let job = vault.prepare_sync(false, LATER + 1800).expect("stale");
+    assert!(vault.apply_sync(job.run(LATER + 1800), LATER + 1800));
+    assert_eq!(asked(&server, from), ["GET /api/accounts/revision-date", "GET /api/sync?excludeDomains=true"]);
+    assert!(file.exists());
+
+    let from = asked(&server, 0).len();
+    let job = vault.prepare_sync(true, LATER + 1800).expect("job");
+    vault.apply_sync(job.run(LATER + 1800), LATER + 1800);
+    assert_eq!(asked(&server, from).len(), 2, "a sync the user asks for always reads the whole vault");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn a_new_item_trashed_restored_and_edited_offline_leaves_the_queue_empty() {
+    let server = Server::start();
+    let home = dir("renamed");
+    let mut vault = Bitwarden::login(&home, &login(&server), NOW).expect("login");
+    server.go_offline(true);
+    let fresh = vault.save_now(&draft("Draft", "x"), NOW).expect("queued");
+    vault.trash_now(&fresh, NOW).expect("trash");
+    vault.restore_now(&fresh).expect("restore");
+    vault.save_now(&edit(&vault, &fresh, "Kept", "y"), NOW).expect("edit");
+    server.go_offline(false);
+    sync(&mut vault);
+    sync(&mut vault);
+    assert!(vault.account().queue.is_empty(), "{:?}", vault.account().queue);
+    assert_eq!(names(&vault), ["Kept"]);
+    let state = server.state.lock().expect("state");
+    assert_eq!(state.ciphers.len(), 1);
+    assert!(state.ciphers[0]["deletedDate"].is_null(), "the restore came after the trash");
+    drop(state);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn an_edit_of_an_item_changed_elsewhere_becomes_a_conflict_instead_of_an_error() {
+    let server = Server::start();
+    let home = dir("outdated");
+    let mut vault = Bitwarden::login(&home, &login(&server), NOW).expect("login");
+    let id = vault.save_now(&draft("GitLab", "first"), NOW).expect("save");
+    server.state.lock().expect("state").touch(&id);
+    vault.save_now(&edit(&vault, &id, "GitLab", "mine"), NOW).expect("kept for the next sync");
+    assert_eq!(server_password(&vault, &id), "mine", "the edit shows at once");
+    let job = vault.prepare_sync(false, NOW).expect("a sync follows at once");
+    vault.apply_sync(job.run(NOW), NOW);
+    let conflicts = vault.conflicts();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].local_password.expose(), "mine");
+    assert_eq!(conflicts[0].remote_password.expose(), "first");
+    assert!(vault.account().queue.is_empty());
+
+    server.state.lock().expect("state").refuse_writes = true;
+    let refused = vault.save_now(&edit(&vault, &id, "GitLab", "again"), NOW);
+    assert!(matches!(refused, Err(Fault::Failed(_))), "any other refusal is reported");
+    assert!(vault.prepare_sync(false, NOW).is_some(), "and the item is read again");
+    let _ = std::fs::remove_dir_all(home);
+}

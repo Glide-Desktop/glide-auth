@@ -9,6 +9,7 @@ use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 use super::collection::{Change, collection_signal};
 use super::{NONE, Secrets, item_path, lock, path};
+use crate::service::unblock;
 use crate::vault::Secret;
 
 const PROMPT_WAIT: Duration = Duration::from_secs(90);
@@ -39,7 +40,7 @@ impl PromptObject {
         let requester = caller_program(&header, connection).await;
         let closed = self.secrets.service.prompts_closed();
         let events = Arc::clone(&self.secrets.events);
-        blocking::unblock(move || events(Response::UnlockRequested { vault: Some(LOGIN.into()), requester })).await;
+        unblock(move || events(Response::UnlockRequested { vault: Some(LOGIN.into()), requester })).await;
         let (secrets, path, bus) = (Arc::clone(&self.secrets), self.path.clone(), connection.clone());
         let spawned = std::thread::Builder::new().name("glide-secrets-prompt".into()).spawn(move || {
             let started = Instant::now();

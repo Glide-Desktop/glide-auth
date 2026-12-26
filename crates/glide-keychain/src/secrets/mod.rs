@@ -18,7 +18,7 @@ use zbus::{ObjectPath, OwnedObjectPath};
 use self::index::Index;
 use self::session::SessionKey;
 use self::sessions::Sessions;
-use crate::service::{Events, Service};
+use crate::service::{Events, Service, unblock};
 use crate::vault::{Item, Secret};
 
 pub use clients::SessionObject;
@@ -111,7 +111,7 @@ impl Secrets {
 
     async fn off<T: Send + 'static>(self: &Arc<Self>, work: impl FnOnce(&Self) -> T + Send + 'static) -> T {
         let secrets = Arc::clone(self);
-        blocking::unblock(move || work(&secrets)).await
+        unblock(move || work(&secrets)).await
     }
 
     fn unlocked(&self) -> bool {

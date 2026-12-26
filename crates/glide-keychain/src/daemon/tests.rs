@@ -275,6 +275,32 @@ fn a_keepass_database_joins_as_a_vault_and_is_remembered() {
     cleanup(&path);
 }
 
+#[test]
+fn a_keepass_file_changed_by_another_program_is_read_when_the_vaults_are_listed() {
+    let (mut daemon, path) = daemon("follow");
+    let file = path.with_file_name("Family.kdbx");
+    crate::kdbx::vault_tests_sample(&file, "door");
+    let add = Request::AddKeePass { path: file.display().to_string(), password: hidden("door"), name: String::new() };
+    assert_eq!(daemon.handle(add), Response::VaultAdded { vault: "keepass-1".into() });
+    let names = |daemon: &mut Daemon| {
+        assert!(matches!(daemon.handle(Request::Vaults), Response::Vaults { .. }));
+        let Response::Items { list } = daemon.handle(Request::Items) else { panic!() };
+        list.into_iter().map(|item| item.name).collect::<Vec<_>>()
+    };
+
+    let mut elsewhere = Daemon::new(temp("follow-elsewhere"), FAST);
+    let add = Request::AddKeePass { path: file.display().to_string(), password: hidden("door"), name: String::new() };
+    assert_eq!(elsewhere.handle(add), Response::VaultAdded { vault: "keepass-1".into() });
+    save(&mut elsewhere, Draft { vault: "keepass-1".into(), ..login("Steam", "new", "") });
+    assert_eq!(names(&mut daemon), ["Jira", "Steam"]);
+
+    std::fs::write(&file, b"half a file").unwrap();
+    assert_eq!(names(&mut daemon), ["Jira", "Steam"], "an unreadable file does not take the items away");
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(names(&mut daemon), ["Jira", "Steam"]);
+    cleanup(&path);
+}
+
 fn card_with_a_hidden_field() -> Draft {
     Draft {
         vault: LOCAL.into(),

@@ -7,6 +7,9 @@ use crate::biometrics::{
 };
 use crate::profile::Profile;
 
+const SEARCH_EVERY: Duration = Duration::from_millis(200);
+const FACE_KEPT: Duration = Duration::from_secs(1);
+
 pub struct VerificationSession {
     pub session_id: String,
     pub profile: Profile,
@@ -14,6 +17,7 @@ pub struct VerificationSession {
     pub required_consensus: i32,
     pub start_time: Instant,
     pub timeout: Duration,
+    pub no_face_timeout: Option<Duration>,
 
     pub is_done: bool,
     pub is_success: bool,
@@ -30,6 +34,8 @@ pub struct VerificationSession {
     consensus_thresholds: Vec<f64>,
     consensus_track_id: i32,
     last_frame: Option<Arc<RgbaImage>>,
+    first_look: Option<Instant>,
+    last_face: Option<Instant>,
 }
 
 impl VerificationSession {
@@ -44,6 +50,7 @@ impl VerificationSession {
             required_consensus: 5,
             start_time: Instant::now(),
             timeout: Duration::from_secs(10),
+            no_face_timeout: None,
             is_done: false,
             is_success: false,
             reason_code: String::new(),
@@ -57,6 +64,17 @@ impl VerificationSession {
             consensus_thresholds: Vec::new(),
             consensus_track_id: 0,
             last_frame: None,
+            first_look: None,
+            last_face: None,
+        }
+    }
+
+    #[must_use]
+    pub fn rest(&self) -> Duration {
+        if self.first_look.is_some() && self.last_face.is_none_or(|at| at.elapsed() > FACE_KEPT) {
+            SEARCH_EVERY
+        } else {
+            Duration::ZERO
         }
     }
 
@@ -72,13 +90,16 @@ impl VerificationSession {
     }
 
     pub fn check_timeout(&mut self) -> bool {
-        if self.is_done || self.start_time.elapsed() <= self.timeout {
+        let nobody = self.last_face.is_none()
+            && self.no_face_timeout.zip(self.first_look).is_some_and(|(limit, since)| since.elapsed() > limit);
+        if self.is_done || (!nobody && self.start_time.elapsed() <= self.timeout) {
             return false;
         }
         self.is_done = true;
         self.is_success = false;
         self.reason_code = match &self.last_evaluation {
             Some(e) if e.face_found && !e.reason_code.is_empty() && e.reason_code != "PASSED" => e.reason_code.clone(),
+            _ if nobody => "NO_FACE_DETECTED".into(),
             _ => "VERIFICATION_TIMEOUT".into(),
         };
         self.status_text = "Verification timed out. Face not matched.".into();
@@ -95,13 +116,22 @@ impl VerificationSession {
         self.consensus_thresholds.clear();
     }
 
+    fn note_look(&mut self, frame: Option<&Arc<RgbaImage>>, face_found: bool) {
+        if let Some(f) = frame {
+            self.last_frame = Some(Arc::clone(f));
+        }
+        let now = Instant::now();
+        self.first_look.get_or_insert(now);
+        if face_found {
+            self.last_face = Some(now);
+        }
+    }
+
     pub fn process_evaluation(&mut self, frame: Option<&Arc<RgbaImage>>, mut eval: BiometricEvaluation) {
         if self.is_done {
             return;
         }
-        if let Some(f) = frame {
-            self.last_frame = Some(Arc::clone(f));
-        }
+        self.note_look(frame, eval.face_found);
 
         if !self.profile.multi_embeddings.is_empty() {
             let live = eval.is_live();
@@ -141,6 +171,7 @@ impl VerificationSession {
         }
 
         if eval.accepted
+            && self.consensus_frames > 0
             && !self.last_accepted_embedding.is_empty()
             && let Some(rec) = &eval.recognition
             && cosine_similarity(&rec.embedding, &self.last_accepted_embedding) < 0.72

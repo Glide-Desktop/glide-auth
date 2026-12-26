@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use glide_config::facekey::{Attempt, Event, PamService, Reason, Source, attempt_line, recent_attempts};
 use glide_face::annotate::annotate;
-use glide_face::biometrics::{Pipeline, RgbaImage, go_time};
+use glide_face::biometrics::{BiometricError, Pipeline, RgbaImage, go_time};
 use glide_face::camera::{self, Camera, CameraError, v4l2};
 use glide_face::cli::{self, Options, Parsed};
 use glide_face::pam;
@@ -15,6 +15,7 @@ use glide_face::protocol::{self, PREVIEW_SIDE, emit};
 use glide_face::session::{EnrollmentState, VerificationSession, build_report, to_pretty_json};
 
 const ENROLL_TIMEOUT: Duration = Duration::from_mins(3);
+const NO_FACE_TIMEOUT: Duration = Duration::from_secs(3);
 const PREVIEW_EVERY: Duration = Duration::from_millis(80);
 const CAPTURE_WIDTH: usize = 640;
 const CAPTURE_HEIGHT: usize = 480;
@@ -91,26 +92,28 @@ fn main() -> ExitCode {
     if opts.verify && matches!(source, Some(Source::Sudo | Source::Polkit)) && !presence::local(store.uid) {
         return finish_verify(&store, &opts, source, false, Reason::Remote);
     }
-    if !opts.image.is_empty() || opts.verify || opts.enroll {
+    if opts.verify && opts.image.is_empty() {
+        return verification(&store, &opts, source);
+    }
+    if !opts.image.is_empty() || opts.enroll {
         let pipeline = match Pipeline::new() {
-            Ok(p) => Arc::new(p),
-            Err(e) => {
-                if opts.stream {
-                    emit(&Event::Failed { reason: Reason::Error, message: e.to_string() });
-                }
-                fatal!("[FATAL] Failed to initialize the face pipeline: {e}");
-            }
+            Ok(p) => p,
+            Err(e) => return pipeline_failed(&opts, &e),
         };
         if !opts.image.is_empty() {
             return image_mode(&pipeline, &store, &opts);
-        }
-        if opts.verify {
-            return verification(&pipeline, &store, &opts, source);
         }
         return enrollment(&pipeline, &store, &opts);
     }
     print!("{}", cli::usage());
     ExitCode::SUCCESS
+}
+
+fn pipeline_failed(opts: &Options, error: &BiometricError) -> ExitCode {
+    if opts.stream {
+        emit(&Event::Failed { reason: Reason::Error, message: error.to_string() });
+    }
+    fatal!("[FATAL] Failed to initialize the face pipeline: {error}");
 }
 
 fn install_exit_on_signal() {
@@ -290,7 +293,7 @@ fn image_mode(pipe: &Pipeline, store: &Store, opts: &Options) -> ExitCode {
     if eval.accepted { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
 
-fn verification(pipe: &Pipeline, store: &Store, opts: &Options, source: Option<Source>) -> ExitCode {
+fn verification(store: &Store, opts: &Options, source: Option<Source>) -> ExitCode {
     if !store.exists() {
         return finish_verify(store, opts, None, false, Reason::NotEnrolled);
     }
@@ -302,7 +305,15 @@ fn verification(pipe: &Pipeline, store: &Store, opts: &Options, source: Option<S
             return finish_verify(store, opts, None, false, Reason::Error);
         }
     };
-    let mut cam = match start_camera(&pick_camera(store, opts), opts) {
+    let (pipe, cam) = std::thread::scope(|scope| {
+        let cam = scope.spawn(|| start_camera(&pick_camera(store, opts), opts));
+        (Pipeline::new(), cam.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    });
+    let pipe = match pipe {
+        Ok(p) => p,
+        Err(e) => return pipeline_failed(opts, &e),
+    };
+    let mut cam = match cam {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Camera: {e}");
@@ -310,11 +321,17 @@ fn verification(pipe: &Pipeline, store: &Store, opts: &Options, source: Option<S
         }
     };
     let mut sess = VerificationSession::new(profile);
+    if matches!(source, Some(Source::Sudo | Source::Polkit)) {
+        sess.no_face_timeout = Some(NO_FACE_TIMEOUT);
+    }
     let mut last_preview = None;
     while !sess.is_done {
+        if source != Some(Source::Test) {
+            std::thread::sleep(sess.rest());
+        }
         match cam.wait_frame(Duration::from_millis(100)) {
             Ok(frame) => {
-                if let Err(e) = sess.process_frame(&frame.image, pipe) {
+                if let Err(e) = sess.process_frame(&frame.image, &pipe) {
                     eprintln!("[WARN] Frame error: {e}");
                 }
                 if opts.stream && source == Some(Source::Test) {

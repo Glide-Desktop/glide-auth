@@ -36,18 +36,13 @@ impl LiveSlot {
     }
 }
 
-struct LiveState {
-    aligner: Landmark68Aligner,
-    slots: [LiveSlot; NEURAL_FACES],
-}
-
 pub struct Pipeline {
     detector: YuNetDetector,
     aligner68: Landmark68Aligner,
     recognizer: FaceRecognizer,
     spoofer: MiniFasNetAntiSpoofer,
     tracker: Mutex<FaceTracker>,
-    live: Mutex<LiveState>,
+    live: Mutex<[LiveSlot; NEURAL_FACES]>,
 
     pub recognition_threshold: f64,
     pub liveness_threshold: f64,
@@ -69,10 +64,7 @@ impl Pipeline {
             recognizer: FaceRecognizer::new().map_err(ctx("FaceRecognizer"))?,
             spoofer: MiniFasNetAntiSpoofer::new().map_err(ctx("MiniFASNet"))?,
             tracker: Mutex::new(FaceTracker::new()),
-            live: Mutex::new(LiveState {
-                aligner: Landmark68Aligner::new().map_err(ctx("live Landmark68Aligner"))?,
-                slots: [LiveSlot::new(), LiveSlot::new()],
-            }),
+            live: Mutex::new([LiveSlot::new(), LiveSlot::new()]),
             recognition_threshold: default_match_threshold(),
             liveness_threshold: DEFAULT_LIVENESS_THRESHOLD,
             quality_thresholds: DEFAULT_QUALITY_THRESHOLDS,
@@ -81,7 +73,7 @@ impl Pipeline {
 
     pub fn reset_tracker(&self) {
         locked(&self.tracker).reset();
-        locked(&self.live).slots.iter_mut().for_each(LiveSlot::reset);
+        locked(&self.live).iter_mut().for_each(LiveSlot::reset);
     }
 
     fn detect_with_landmarks(&self, frame: &RgbaImage) -> Result<Vec<DetectedFace>, BiometricError> {
@@ -195,12 +187,11 @@ impl Pipeline {
         }
         let mut live = locked(&self.live);
         let now = Instant::now();
-        let LiveState { aligner, slots } = &mut *live;
-        for (face, slot) in faces.iter_mut().zip(slots.iter_mut()) {
+        for (face, slot) in faces.iter_mut().zip(live.iter_mut()) {
             for pass in 0..2 {
                 let (ox, oy) = face.anchor();
                 let old_span = landmark_span(face);
-                let Ok(dense) = aligner.predict68(frame, face) else { break };
+                let Ok(dense) = self.aligner68.predict68(frame, face) else { break };
                 if dense.len() < DENSE_LANDMARK_COUNT {
                     break;
                 }

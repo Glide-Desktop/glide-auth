@@ -193,6 +193,14 @@ impl Provider for Local {
         }
     }
 
+    fn id(&self) -> &str {
+        LOCAL
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
     fn exists(&self) -> bool {
         self.path.exists()
     }

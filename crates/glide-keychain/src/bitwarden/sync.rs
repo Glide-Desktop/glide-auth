@@ -84,6 +84,12 @@ pub fn normalize(queue: Vec<Pending>) -> Vec<Pending> {
             out.push(pending);
         }
     }
+    let saved: HashSet<String> = out
+        .iter()
+        .filter(|pending| matches!(pending, Pending::Save { .. }))
+        .map(|pending| pending.id().to_string())
+        .collect();
+    out.retain(|pending| !is_new(pending.id()) || saved.contains(pending.id()));
     out
 }
 
@@ -238,8 +244,23 @@ pub fn flush(session: &mut Session, queue: Vec<Pending>, server: &Value, now: u6
     flushed
 }
 
-pub fn fetch(session: &mut Session, now: u64) -> Result<Value, ApiError> {
-    session.call(now, |client, token| client.get("/sync?excludeDomains=true", token))
+#[derive(Debug)]
+pub struct Fresh {
+    pub revision: Option<u64>,
+    pub vault: Value,
+}
+
+pub fn fetch(session: &mut Session, known: Option<u64>, now: u64) -> Result<Option<Fresh>, ApiError> {
+    let revision = match session.call(now, |client, token| client.get("/accounts/revision-date", token)) {
+        Ok(date) => date.as_u64(),
+        Err(ApiError::Rejected(_)) => None,
+        Err(error) => return Err(error),
+    };
+    if known.is_some() && revision == known {
+        return Ok(None);
+    }
+    let vault = session.call(now, |client, token| client.get("/sync?excludeDomains=true", token))?;
+    Ok(Some(Fresh { revision, vault }))
 }
 
 /// One change to send at once, while the daemon is not locked.
@@ -274,6 +295,7 @@ impl ChangeJob {
 pub struct SyncJob {
     pub session: Session,
     pub queue: Vec<Pending>,
+    pub known: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -281,28 +303,26 @@ pub struct SyncDone {
     pub session: Session,
     pub consumed: usize,
     pub flushed: Flushed,
-    pub fresh: Result<Value, ApiError>,
+    pub fresh: Result<Option<Fresh>, ApiError>,
 }
 
 impl SyncJob {
     #[must_use]
     pub fn run(self, now: u64) -> SyncDone {
-        let Self { mut session, queue } = self;
+        let Self { mut session, queue, known } = self;
         let consumed = queue.len();
-        let fresh = match fetch(&mut session, now) {
-            Ok(fresh) => fresh,
-            Err(error) => return SyncDone { session, consumed: 0, flushed: Flushed::default(), fresh: Err(error) },
+        let mut fresh = match fetch(&mut session, known, now) {
+            Ok(Some(fresh)) => fresh,
+            other => return SyncDone { session, consumed: 0, flushed: Flushed::default(), fresh: other },
         };
-        let mut flushed = flush(&mut session, queue, &fresh, now);
-        let fresh = if flushed.pushed > 0 {
-            fetch(&mut session, now).unwrap_or_else(|_| {
-                flushed.stale = true;
-                fresh
-            })
-        } else {
-            fresh
-        };
-        SyncDone { session, consumed, flushed, fresh: Ok(fresh) }
+        let mut flushed = flush(&mut session, queue, &fresh.vault, now);
+        if flushed.pushed > 0 {
+            match fetch(&mut session, None, now) {
+                Ok(Some(again)) => fresh = again,
+                _ => flushed.stale = true,
+            }
+        }
+        SyncDone { session, consumed, flushed, fresh: Ok(Some(fresh)) }
     }
 }
 
@@ -325,6 +345,15 @@ mod tests {
         let queue =
             vec![save("new:x", None, 1), Pending::Trash { id: "new:x".into() }, Pending::Purge { id: "new:x".into() }];
         assert!(normalize(queue).is_empty());
+    }
+
+    #[test]
+    fn a_change_of_a_new_item_whose_save_is_gone_does_not_wait_for_ever() {
+        let trash = Pending::Trash { id: "new:x".into() };
+        let restore = Pending::Restore { id: "new:x".into() };
+        assert!(normalize(vec![trash.clone(), restore.clone()]).is_empty());
+        let queue = vec![trash, restore, save("new:x", None, 1)];
+        assert_eq!(normalize(queue.clone()), queue, "with its save they still have a meaning");
     }
 
     #[test]

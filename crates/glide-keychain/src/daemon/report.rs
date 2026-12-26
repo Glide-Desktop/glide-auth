@@ -41,7 +41,7 @@ impl Daemon {
                 continue;
             }
             report.checked += 1;
-            let item = ItemRef::new(provider.vault().id, &record.id);
+            let item = ItemRef::new(provider.id(), &record.id);
             if strength(&record.password_text()) <= 1 {
                 report.weak.push(item.clone());
             }
@@ -65,7 +65,7 @@ impl Daemon {
         let mut seen: HashMap<String, Vec<ItemRef>> = HashMap::new();
         for (provider, record) in self.open_records() {
             if record.deleted.is_none() && record.kind == ItemKind::Login && !record.password.expose().is_empty() {
-                seen.entry(record.password_text()).or_default().push(ItemRef::new(provider.vault().id, &record.id));
+                seen.entry(record.password_text()).or_default().push(ItemRef::new(provider.id(), &record.id));
             }
         }
         seen

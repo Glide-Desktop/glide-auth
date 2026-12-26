@@ -66,6 +66,8 @@ pub fn build_session(model: &[u8], name: &str) -> Result<Session, BiometricError
             .with_optimization_level(GraphOptimizationLevel::Level2)?
             .with_intra_threads(2)?
             .with_inter_threads(1)?
+            .with_intra_op_spinning(false)?
+            .with_inter_op_spinning(false)?
             .commit_from_memory(model)
     };
     build().map_err(|e| BiometricError::Init(format!("failed to create {name} session: {e}")))

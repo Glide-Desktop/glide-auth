@@ -122,7 +122,7 @@ impl Daemon {
     }
 
     fn index(&self, vault: &str) -> Result<usize, Fault> {
-        self.providers.iter().position(|provider| provider.vault().id == vault).ok_or(Fault::NotFound)
+        self.providers.iter().position(|provider| provider.id() == vault).ok_or(Fault::NotFound)
     }
 
     fn provider(&self, vault: &str) -> Result<&dyn Provider, Fault> {

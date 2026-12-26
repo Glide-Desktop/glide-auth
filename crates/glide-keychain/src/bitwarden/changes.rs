@@ -164,6 +164,8 @@ impl Bitwarden {
             }
         }
         let id = pending.id().to_string();
+        let outdated = matches!(&pending, Pending::Save { base: Some(_), .. })
+            && matches!(&result, Err(ApiError::Rejected(reason)) if reason.contains("out of date"));
         let outcome = match result {
             Ok(item) if matches!(pending, Pending::Save { .. }) => {
                 self.offline = false;
@@ -182,8 +184,8 @@ impl Bitwarden {
                 }
                 self.save_account().map(|()| id)
             }
-            Err(ApiError::Offline(_)) => {
-                self.offline = true;
+            Err(error) if outdated || matches!(error, ApiError::Offline(_)) => {
+                self.offline = !outdated;
                 self.apply_locally(&pending, now);
                 // It was made before anything that queued up while the call ran.
                 self.account.queue.insert(0, pending);
@@ -193,6 +195,7 @@ impl Bitwarden {
             }
             Err(error) => {
                 self.note(&error);
+                self.wanted |= matches!(error, ApiError::Rejected(_));
                 let _ = self.save_account();
                 Err(Fault::Failed(error.to_string()))
             }

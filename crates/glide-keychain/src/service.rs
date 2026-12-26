@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use glide_ipc::keychain::{Hidden, Login, Request, Response};
@@ -13,6 +14,32 @@ pub type Events = Arc<dyn Fn(Response) + Send + Sync>;
 const TICK: Duration = Duration::from_mins(1);
 
 type Toggle = Box<dyn Fn(bool) + Send + Sync>;
+
+pub(crate) async fn unblock<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let answer = Arc::new(Mutex::new((None, None::<Waker>)));
+    let filled = Arc::clone(&answer);
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        let waker = {
+            let mut answer = filled.lock().unwrap_or_else(PoisonError::into_inner);
+            answer.0 = Some(result);
+            answer.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    });
+    let result = std::future::poll_fn(move |context| {
+        let mut answer = answer.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(result) = answer.0.take() {
+            Poll::Ready(result)
+        } else {
+            answer.1 = Some(context.waker().clone());
+            Poll::Pending
+        }
+    });
+    result.await.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
 
 pub struct Service {
     daemon: Arc<Mutex<Daemon>>,
@@ -168,11 +195,33 @@ fn sync_loop(daemon: &Mutex<Daemon>, signals: &mpsc::Receiver<bool>, events: &Ev
         if jobs.is_empty() {
             continue;
         }
-        events(Response::Changed);
+        if jobs.iter().any(|(_, job)| job.known.is_none()) {
+            events(Response::Changed);
+        }
+        let mut changed = false;
         for (vault, job) in jobs {
             let done = job.run(now);
-            lock().finish_sync(&vault, done);
+            changed |= lock().finish_sync(&vault, done);
         }
-        events(Response::Changed);
+        if changed {
+            events(Response::Changed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocking_work_answers_from_a_thread_of_its_own() {
+        let caller = std::thread::current().id();
+        let work = || {
+            std::thread::sleep(Duration::from_millis(20));
+            std::thread::current().id()
+        };
+        assert_ne!(glide_bus::block_on(unblock(work)), caller);
+        let failing = std::panic::catch_unwind(|| glide_bus::block_on(unblock(|| panic!("work failed"))));
+        assert!(failing.is_err(), "a failure reaches the caller instead of leaving it waiting");
     }
 }

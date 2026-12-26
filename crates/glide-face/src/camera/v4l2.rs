@@ -313,8 +313,7 @@ impl V4l2Camera {
 }
 
 fn capture_loop(stream: &Stream, name: &'static str, slot: &FrameSlot, stop: &AtomicBool, seq: &AtomicU64) {
-    let (w, h) = (stream.width, stream.height);
-    let mut raw = Vec::new();
+    let (w, h, pixfmt) = (stream.width, stream.height, stream.pixfmt);
     while !stop.load(Ordering::SeqCst) {
         let mut pfd = libc::pollfd { fd: stream.fd, events: libc::POLLIN, revents: 0 };
         // SAFETY: `pfd` is one valid, writable pollfd for the duration of the call.
@@ -342,13 +341,12 @@ fn capture_loop(stream: &Stream, name: &'static str, slot: &FrameSlot, stop: &At
             slot.fail(CameraError::Device("camera stream ended unexpectedly".into()));
             return;
         }
-        let start = Instant::now();
+        let timestamp = Instant::now();
         let len = (buf.bytesused as usize).min(stream.maps.get(buf.index as usize).map_or(0, |m| m.len));
-        if let Some(m) = stream.maps.get(buf.index as usize) {
-            raw.clear();
+        let raw = stream.maps.get(buf.index as usize).map_or_else(Vec::new, |m| {
             // SAFETY: the dequeued buffer is mapped for `m.len` bytes and `len` never exceeds it.
-            raw.extend_from_slice(unsafe { std::slice::from_raw_parts(m.ptr as *const u8, len) });
-        }
+            unsafe { std::slice::from_raw_parts(m.ptr as *const u8, len) }.to_vec()
+        });
         if xioctl(stream.fd, VIDIOC_QBUF, &mut buf).is_err() {
             slot.fail(CameraError::Device("camera stream ended unexpectedly".into()));
             return;
@@ -356,31 +354,32 @@ fn capture_loop(stream: &Stream, name: &'static str, slot: &FrameSlot, stop: &At
         if raw.is_empty() {
             continue;
         }
-        let image = match stream.pixfmt {
-            PIX_FMT_MJPEG => match RgbaImage::decode(&raw) {
-                Ok(img) => img,
-                Err(_) => continue,
-            },
-            PIX_FMT_YUYV => {
-                if raw.len() < w * h * 2 {
-                    continue;
-                }
-                let mut img = RgbaImage::new(w, h);
-                decode_yuyv_to_rgba(&raw, &mut img.pix, w, h);
-                img
-            }
-            _ => continue,
-        };
-        let (fw, fh) = (image.width, image.height);
-        slot.publish(Frame {
-            image: Arc::new(image),
-            width: fw,
-            height: fh,
-            format: name,
-            timestamp: start,
-            sequence: seq.fetch_add(1, Ordering::SeqCst) + 1,
-            capture_time: start.elapsed(),
+        let sequence = seq.fetch_add(1, Ordering::SeqCst) + 1;
+        slot.publish(move || {
+            let begun = Instant::now();
+            let image = decode(&raw, pixfmt, w, h)?;
+            Some(Frame {
+                width: image.width,
+                height: image.height,
+                image: Arc::new(image),
+                format: name,
+                timestamp,
+                sequence,
+                capture_time: begun.elapsed(),
+            })
         });
+    }
+}
+
+fn decode(raw: &[u8], pixfmt: u32, w: usize, h: usize) -> Option<RgbaImage> {
+    match pixfmt {
+        PIX_FMT_MJPEG => RgbaImage::decode(raw).ok(),
+        PIX_FMT_YUYV if raw.len() >= w * h * 2 => {
+            let mut img = RgbaImage::new(w, h);
+            decode_yuyv_to_rgba(raw, &mut img.pix, w, h);
+            Some(img)
+        }
+        _ => None,
     }
 }
 

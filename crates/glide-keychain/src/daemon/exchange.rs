@@ -8,9 +8,7 @@ impl Daemon {
     #[must_use]
     pub fn export_records(&self, vault: Option<&str>) -> Vec<Record> {
         self.open_records()
-            .filter(|(provider, record)| {
-                record.deleted.is_none() && vault.is_none_or(|vault| provider.vault().id == vault)
-            })
+            .filter(|(provider, record)| record.deleted.is_none() && vault.is_none_or(|vault| provider.id() == vault))
             .map(|(_, record)| record.clone())
             .collect()
     }

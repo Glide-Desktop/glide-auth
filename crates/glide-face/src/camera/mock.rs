@@ -45,14 +45,18 @@ impl Camera for MockCamera {
             let base = Arc::new(base);
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(33));
-                slot.publish(Frame {
-                    image: Arc::new((*base).clone()),
-                    width: w,
-                    height: h,
-                    format: "MOCK",
-                    timestamp: Instant::now(),
-                    sequence: seq.fetch_add(1, Ordering::SeqCst) + 1,
-                    capture_time: Duration::ZERO,
+                let (image, timestamp, sequence) =
+                    (Arc::clone(&base), Instant::now(), seq.fetch_add(1, Ordering::SeqCst) + 1);
+                slot.publish(move || {
+                    Some(Frame {
+                        image,
+                        width: w,
+                        height: h,
+                        format: "MOCK",
+                        timestamp,
+                        sequence,
+                        capture_time: Duration::ZERO,
+                    })
                 });
             }
         }));

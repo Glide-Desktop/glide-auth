@@ -6,7 +6,7 @@ use super::api::{ApiError, field, list, text};
 use super::changes::with_id;
 use super::cipher::Keys;
 use super::crypto::{PrivateKey, SymmetricKey};
-use super::sync::{normalize, rebase};
+use super::sync::{Fresh, normalize, rebase};
 use super::{Bitwarden, Pending, StoredClash, SyncDone, SyncJob, cipher};
 use crate::provider::{Fault, Record};
 
@@ -52,19 +52,26 @@ impl Bitwarden {
         }
         let rested = now.saturating_sub(self.attempted) >= RETRY_AFTER;
         let stale = self.account.synced_at.is_none_or(|at| now.saturating_sub(at) >= SYNC_EVERY);
-        if !(force || self.wanted || (rested && stale)) {
+        let asked = force || self.wanted;
+        if !(asked || (rested && stale)) {
             return None;
         }
-        let job = SyncJob { session: open.session.clone(), queue: self.account.queue.clone() };
+        let known = self.account.revision.filter(|_| !asked && self.account.queue.is_empty());
+        let job = SyncJob { session: open.session.clone(), queue: self.account.queue.clone(), known };
         self.syncing = true;
+        self.quiet = known.is_some();
         self.wanted = false;
         self.attempted = now;
         Some(job)
     }
 
-    pub fn apply_sync(&mut self, done: SyncDone, now: u64) {
+    pub fn apply_sync(&mut self, done: SyncDone, now: u64) -> bool {
         self.syncing = false;
+        let quiet = std::mem::take(&mut self.quiet);
+        let before = (self.offline, self.failure.clone());
         let SyncDone { session, consumed, flushed, fresh } = done;
+        let fetched = matches!(fresh, Ok(Some(_)));
+        let renewed = self.account.refresh != session.sealed_refresh();
         self.account.refresh = session.sealed_refresh();
         if let Some(open) = self.open.as_mut() {
             open.session.adopt_tokens(&session);
@@ -78,10 +85,15 @@ impl Bitwarden {
                 eprintln!("glide-keychain: {} did not sync ({error})", self.account.id);
                 self.failure = Some(error.to_string());
             }
-            Ok(fresh) => {
+            Ok(None) => {
+                self.offline = false;
+                self.failure = None;
+                self.account.synced_at = Some(now);
+            }
+            Ok(Some(Fresh { revision, vault: fresh })) => {
                 let later = self.account.queue.split_off(consumed.min(self.account.queue.len()));
-                let mut queue = flushed.kept;
-                queue.extend(later.into_iter().map(|pending| pending.renamed(&flushed.renamed)));
+                let mut queue: Vec<Pending> =
+                    flushed.kept.into_iter().chain(later).map(|pending| pending.renamed(&flushed.renamed)).collect();
                 if !flushed.stale {
                     queue = rebase(queue, &flushed.touched, &fresh);
                 }
@@ -93,6 +105,7 @@ impl Bitwarden {
                 self.offline = flushed.offline;
                 self.failure = flushed.failure;
                 self.account.synced_at = Some(now);
+                self.account.revision = revision;
                 if self.open.is_some() {
                     if let Err(fault) = self.adopt(&fresh) {
                         eprintln!("glide-keychain: {} could not read its sync ({fault})", self.account.id);
@@ -105,9 +118,12 @@ impl Bitwarden {
                 }
             }
         }
-        if let Err(fault) = self.save_account() {
+        if (fetched || renewed)
+            && let Err(fault) = self.save_account()
+        {
             eprintln!("glide-keychain: {} could not be saved ({fault})", self.account.id);
         }
+        !quiet || fetched || before != (self.offline, self.failure.clone())
     }
 
     pub(super) fn clash_records(&self, clash: &StoredClash) -> Option<(Record, Record)> {

@@ -56,6 +56,8 @@ pub struct Account {
     #[serde(default)]
     pub synced_at: Option<u64>,
     #[serde(default)]
+    pub revision: Option<u64>,
+    #[serde(default)]
     pub queue: Vec<Pending>,
     #[serde(default)]
     pub clashes: Vec<StoredClash>,
@@ -69,6 +71,7 @@ struct Open {
     folders: HashMap<String, String>,
 }
 
+#[allow(clippy::struct_excessive_bools)] // Independent marks of the background sync, none excludes another
 pub struct Bitwarden {
     path: PathBuf,
     account: Account,
@@ -77,6 +80,7 @@ pub struct Bitwarden {
     offline: bool,
     failure: Option<String>,
     syncing: bool,
+    quiet: bool,
     wanted: bool,
     attempted: u64,
 }
@@ -135,6 +139,7 @@ impl Bitwarden {
             offline: false,
             failure: None,
             syncing: false,
+            quiet: false,
             wanted: false,
             attempted: 0,
         }

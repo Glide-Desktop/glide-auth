@@ -19,7 +19,7 @@ impl Daemon {
         let Some(accounts) = &self.accounts else {
             return;
         };
-        let local_name = self.provider(LOCAL).map(|local| local.vault().name).unwrap_or_default();
+        let local_name = self.provider(LOCAL).map(|local| local.name().to_string()).unwrap_or_default();
         let keepass = self.providers.iter().filter_map(|provider| provider.registration()).collect();
         let settings = Settings { default: self.default.clone(), local_name, keepass };
         if let Ok(bytes) = serde_json::to_vec_pretty(&settings) {

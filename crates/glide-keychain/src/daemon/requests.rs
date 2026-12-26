@@ -10,7 +10,10 @@ impl Daemon {
                 exists: self.providers.iter().any(|provider| provider.exists()),
                 unlocked: self.providers.iter().any(|provider| provider.unlocked()),
             },
-            Request::Vaults => Response::Vaults { list: self.vaults(), default: self.default.clone() },
+            Request::Vaults => {
+                self.providers.iter_mut().for_each(|provider| provider.follow_file());
+                Response::Vaults { list: self.vaults(), default: self.default.clone() }
+            }
             Request::Create { password } => done(self.provider_mut(LOCAL).and_then(|local| local.create(&password))),
             Request::Unlock { vault, password } if vault == LOGIN => self.unlock_login(&password, false),
             Request::Unlock { vault, password } => {
@@ -56,7 +59,7 @@ impl Daemon {
                     .providers
                     .iter()
                     .filter_map(|provider| {
-                        let vault = provider.vault().id;
+                        let vault = provider.id().to_string();
                         provider.folders().ok().map(|folders| (vault, folders))
                     })
                     .flat_map(|(vault, folders)| {

@@ -15,7 +15,6 @@ pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 rsa = "0.10"
 ureq = { version = "3", features = ["json"] }
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
-blocking = "1"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 data-encoding = "2"
 getrandom = { version = "0.4", features = ["sys_rng"] }

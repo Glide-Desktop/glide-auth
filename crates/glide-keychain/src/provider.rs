@@ -136,6 +136,10 @@ fn secret_of(hidden: &Hidden) -> Secret {
 pub trait Provider: std::marker::Send {
     fn vault(&self) -> Vault;
 
+    fn id(&self) -> &str;
+
+    fn name(&self) -> &str;
+
     fn exists(&self) -> bool;
 
     fn unlocked(&self) -> bool;
@@ -170,6 +174,8 @@ pub trait Provider: std::marker::Send {
     fn sync(&mut self) -> Result<(), Fault> {
         Ok(())
     }
+
+    fn follow_file(&mut self) {}
 
     fn conflicts(&self) -> Vec<Conflict> {
         Vec::new()
@@ -209,7 +215,9 @@ pub trait Provider: std::marker::Send {
         None
     }
 
-    fn finish_sync(&mut self, _done: crate::bitwarden::SyncDone, _now: u64) {}
+    fn finish_sync(&mut self, _done: crate::bitwarden::SyncDone, _now: u64) -> bool {
+        false
+    }
 
     /// Prepares the server call for a save, trash, restore or purge, so it can run without the daemon lock.
     /// `None` means the change is made (or queued) on this computer by the usual methods.

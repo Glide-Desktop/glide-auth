@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use glide_ipc::keychain::{AppLink, ItemKind, Matching, Passkey, Site};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use super::api::{field, list, number, text};
 use super::crypto::{CryptoError, SymmetricKey, decrypt_optional};
@@ -238,6 +241,14 @@ fn split_expiry(expiry: &str) -> (String, String) {
     (month.trim().trim_start_matches('0').to_string(), year)
 }
 
+fn sealed_uri(key: &SymmetricKey, uri: &str, matching: Option<u64>) -> Result<Value, CryptoError> {
+    Ok(json!({
+        "uri": key.encrypt_text(uri)?,
+        "uriChecksum": key.encrypt_text(&STANDARD.encode(Sha256::digest(uri.as_bytes())))?,
+        "match": matching,
+    }))
+}
+
 pub fn request(record: &Record, raw: Option<&Value>, keys: &Keys, folder: Option<&str>) -> Result<Value, CryptoError> {
     let empty = Value::Object(Map::new());
     let raw = raw.unwrap_or(&empty);
@@ -265,10 +276,10 @@ pub fn request(record: &Record, raw: Option<&Value>, keys: &Keys, folder: Option
         login.insert("totp".into(), sealed_bytes(&key, &record.totp)?);
         let mut uris = Vec::new();
         for site in &record.sites {
-            uris.push(json!({ "uri": key.encrypt_text(&site.uri)?, "match": code_of_matching(site.matching) }));
+            uris.push(sealed_uri(&key, &site.uri, code_of_matching(site.matching))?);
         }
         for app in &record.apps {
-            uris.push(json!({ "uri": key.encrypt_text(&app_uri(app))?, "match": 5 }));
+            uris.push(sealed_uri(&key, &app_uri(app), Some(5))?);
         }
         login.insert("uris".into(), Value::Array(uris));
         body.insert("login".into(), Value::Object(login));
@@ -373,6 +384,22 @@ mod tests {
         assert_eq!(back.folder, "Робота");
         assert!(back.favorite);
         assert_eq!(back.history, original.history);
+    }
+
+    #[test]
+    fn every_uri_carries_the_checksum_official_clients_ask_for_under_the_items_own_key() {
+        let keys = keys();
+        let own = SymmetricKey::generate().expect("key");
+        let wrapped = keys.user.encrypt(&own.to_bytes()).expect("wrap");
+        let raw = json!({ "id": "c1", "type": 1, "key": wrapped });
+        let body = request(&sample(), Some(&raw), &keys, None).expect("request");
+        let uris = body["login"]["uris"].as_array().expect("uris");
+        assert_eq!(uris.len(), 2);
+        let sum = own.decrypt_text(uris[0]["uriChecksum"].as_str().expect("checksum")).expect("text");
+        assert_eq!(sum, "OusAJGA4HG8ljoOV0wJvVx8NmnZIjc2DdjmxOu0xZWA=");
+        let app = own.decrypt_text(uris[1]["uri"].as_str().expect("uri")).expect("text");
+        let sum = own.decrypt_text(uris[1]["uriChecksum"].as_str().expect("checksum")).expect("text");
+        assert_eq!(sum, STANDARD.encode(Sha256::digest(app.as_bytes())));
     }
 
     #[test]

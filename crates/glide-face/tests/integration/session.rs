@@ -119,6 +119,71 @@ fn verification_timeout_without_frames() {
     assert_eq!(sess.report.as_ref().unwrap().verdict, "FAIL");
 }
 
+fn look(embedding: [f32; 2]) -> BiometricEvaluation {
+    BiometricEvaluation {
+        face_found: true,
+        accepted: true,
+        reason_code: "PASSED".into(),
+        recognition: Some(RecognitionResult {
+            similarity: 0.7,
+            threshold: 0.5,
+            matched: true,
+            embedding: embedding.to_vec(),
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn one_unusual_first_frame_does_not_block_the_good_ones_after_it() {
+    let mut sess = VerificationSession::new(Profile { embedding: vec![1.0, 0.0], ..Default::default() });
+    let half_turned = [0.70, 0.714_14];
+    sess.process_evaluation(None, look(half_turned));
+    assert_eq!(sess.consensus_frames, 1);
+    sess.process_evaluation(None, look([1.0, 0.0]));
+    assert_eq!(sess.consensus_frames, 0, "a jump within one consensus is still refused");
+    for _ in 0..sess.required_consensus {
+        assert!(!sess.is_done);
+        sess.process_evaluation(None, look([1.0, 0.0]));
+    }
+    assert!(sess.is_success, "{}", sess.status_text);
+}
+
+#[test]
+fn the_camera_is_looked_at_slowly_until_a_face_comes() {
+    let mut sess = VerificationSession::new(Profile { embedding: vec![1.0, 0.0], ..Default::default() });
+    assert_eq!(sess.rest(), Duration::ZERO, "the first frame is not delayed");
+    sess.process_evaluation(None, BiometricEvaluation::default());
+    assert!(sess.rest() >= Duration::from_millis(200));
+    let mut unsure = look([1.0, 0.0]);
+    unsure.accepted = false;
+    sess.process_evaluation(None, unsure);
+    assert_eq!(sess.rest(), Duration::ZERO, "a face is followed at the full rate");
+    sess.process_evaluation(None, BiometricEvaluation::default());
+    assert_eq!(sess.rest(), Duration::ZERO, "one missed frame does not slow it down");
+}
+
+#[test]
+fn nobody_in_view_ends_early_only_when_asked_and_never_after_a_face() {
+    let profile = || Profile { embedding: vec![1.0, 0.0], ..Default::default() };
+    let limit = Some(Duration::from_millis(5));
+    let run = |limit: Option<Duration>, first: BiometricEvaluation| {
+        let mut sess = VerificationSession::new(profile());
+        sess.no_face_timeout = limit;
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(!sess.check_timeout(), "a camera that is still starting is waited for");
+        sess.process_evaluation(None, first);
+        std::thread::sleep(Duration::from_millis(10));
+        sess.check_timeout();
+        sess
+    };
+    let nobody = run(limit, BiometricEvaluation::default());
+    assert!(nobody.is_done && !nobody.is_success);
+    assert_eq!(nobody.reason_code, "NO_FACE_DETECTED");
+    assert!(!run(None, BiometricEvaluation::default()).is_done, "the lock screen keeps its full time");
+    assert!(!run(limit, look([1.0, 0.0])).is_done);
+}
+
 #[test]
 fn report_generation() {
     let mut eval =

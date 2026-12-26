@@ -40,6 +40,7 @@ struct Open {
     database: Database,
     password: Zeroizing<String>,
     stamp: Option<Stamp>,
+    unread: Option<Stamp>,
     records: Vec<Record>,
     folders: Vec<String>,
 }
@@ -171,6 +172,14 @@ impl Provider for KeePass {
         }
     }
 
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
     fn exists(&self) -> bool {
         self.path.exists()
     }
@@ -185,6 +194,7 @@ impl Provider for KeePass {
             database: Database::new(),
             password: Zeroizing::new(password.expose().to_string()),
             stamp: None,
+            unread: None,
             records: Vec::new(),
             folders: Vec::new(),
         };
@@ -266,6 +276,19 @@ impl Provider for KeePass {
 
     fn sync(&mut self) -> Result<(), Fault> {
         if self.open.is_some() { self.refresh() } else { Ok(()) }
+    }
+
+    fn follow_file(&mut self) {
+        let at = stamp(&self.path);
+        if self.open.as_ref().is_none_or(|open| at == open.unread) {
+            return;
+        }
+        if let Err(fault) = self.refresh() {
+            eprintln!("glide-keychain: {} keeps its last copy, the changed file was not read ({fault})", self.id);
+            if let Some(open) = self.open.as_mut() {
+                open.unread = at;
+            }
+        }
     }
 
     fn rename(&mut self, name: &str) {

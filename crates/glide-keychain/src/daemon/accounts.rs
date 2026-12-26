@@ -9,7 +9,7 @@ use crate::provider::{Fault, Provider};
 
 impl Daemon {
     pub fn adopt_bitwarden(&mut self, mut account: Bitwarden) -> Response {
-        let vault = account.vault().id;
+        let vault = account.id().to_string();
         let mut was_default = false;
         if let Some(existing) = self.providers.iter().position(|provider| {
             let known = provider.vault();
@@ -21,7 +21,7 @@ impl Daemon {
                 account.inherit_offline(offline);
             }
             let _ = self.providers[existing].forget();
-            was_default = self.providers.remove(existing).vault().id == self.default;
+            was_default = self.providers.remove(existing).id() == self.default;
         }
         self.providers.push(Box::new(account));
         if was_default {
@@ -48,7 +48,7 @@ impl Daemon {
             .iter()
             .position(|provider| provider.registration().is_some_and(|registered| registered.path == path))
         {
-            let vault = self.providers[known].vault().id;
+            let vault = self.providers[known].id().to_string();
             return self.providers[known].unlock(password).map_or_else(failed, |()| Response::VaultAdded { vault });
         }
         let number = (1..=self.providers.len() + 1)
@@ -82,15 +82,13 @@ impl Daemon {
         let now = (self.clock)();
         self.providers
             .iter_mut()
-            .filter_map(|provider| provider.begin_sync(force, now).map(|job| (provider.vault().id, job)))
+            .filter_map(|provider| provider.begin_sync(force, now).map(|job| (provider.id().to_string(), job)))
             .collect()
     }
 
-    pub fn finish_sync(&mut self, vault: &str, done: SyncDone) {
+    pub fn finish_sync(&mut self, vault: &str, done: SyncDone) -> bool {
         let now = (self.clock)();
-        if let Ok(provider) = self.provider_mut(vault) {
-            provider.finish_sync(done, now);
-        }
+        self.provider_mut(vault).is_ok_and(|provider| provider.finish_sync(done, now))
     }
 
     pub(super) fn accounts(&mut self, request: Request) -> Response {
@@ -128,7 +126,7 @@ impl Daemon {
             Request::Sync { vault } => {
                 let mut result = Ok(());
                 for provider in &mut self.providers {
-                    if vault.as_ref().is_none_or(|vault| &provider.vault().id == vault) && provider.unlocked() {
+                    if vault.as_ref().is_none_or(|vault| provider.id() == vault) && provider.unlocked() {
                         result = result.and(provider.sync());
                     }
                 }

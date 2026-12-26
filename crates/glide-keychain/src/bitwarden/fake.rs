@@ -193,6 +193,7 @@ fn route(shared: &Shared, method: &str, path: &str, body: &str, bearer: &str) ->
         ("POST" | "PUT", path) if state.refuse_writes && path.starts_with("/api/ciphers") => {
             (400, json!({ "message": "The field Name must be a string with a maximum length of 1000." }))
         }
+        ("GET", "/api/accounts/revision-date") => (200, json!(state.next)),
         ("GET", "/api/sync?excludeDomains=true") => (
             200,
             json!({
